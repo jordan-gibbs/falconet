@@ -1,0 +1,67 @@
+{
+  "name": "falconet",
+  "version": "0.1.0",
+  "description": "Ultra-fast, lightweight BYOK web search and primary-data verified answer MCP: 9 web search APIs, 20 zero-key structured adapters, 6 LLM backends, System-1 noise pruning, and ~96% frontier token savings.",
+  "type": "module",
+  "keywords": [
+    "falconet",
+    "mcp",
+    "model-context-protocol",
+    "web-search",
+    "ai-agents",
+    "byok",
+    "openrouter",
+    "cloudflare-workers",
+    "verified-answers"
+  ],
+  "homepage": "https://github.com/jordan-gibbs/falconet#readme",
+  "bugs": {
+    "url": "https://github.com/jordan-gibbs/falconet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jordan-gibbs/falconet.git"
+  },
+  "files": [
+    "src/",
+    "LICENSE",
+    "README.md",
+    "INSTALL.md",
+    "CHANGELOG.md",
+    ".env.example"
+  ],
+  "bin": {
+    "falconet": "./src/cli.mjs",
+    "falconet-mcp": "./src/mcp/stdio.mjs"
+  },
+  "exports": {
+    ".": "./src/engine/pipeline.mjs",
+    "./mcp": "./src/mcp/handler.mjs",
+    "./worker": "./src/mcp/http.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.mjs test/prod.test.mjs test/providers.test.mjs test/plumbing.test.mjs",
+    "test:unit": "node --test test/unit.test.mjs",
+    "test:prod": "node --test test/prod.test.mjs",
+    "test:providers": "node --test test/providers.test.mjs",
+    "test:plumbing": "node --test test/plumbing.test.mjs",
+    "smoke": "node test/smoke_live.mjs",
+    "setup": "node src/cli.mjs setup",
+    "providers": "node src/cli.mjs providers",
+    "doctor": "node src/cli.mjs doctor",
+    "mcp": "node src/mcp/stdio.mjs",
+    "serve": "node src/cli.mjs serve",
+    "sync:l1": "node scripts/sync_l1_r2.mjs",
+    "bench:hard20": "node bench/run_bench.mjs --suite naive-hard20 --arm falconet --concurrency 5",
+    "bench:structured": "node bench/run_bench.mjs --suite structured --concurrency 4",
+    "bench:fetch": "node bench/fetch_public_benches.mjs",
+    "bench:frames": "node bench/run_public_benches.mjs --bench frames --limit 20 --concurrency 5",
+    "bench:simpleqa": "node bench/run_public_benches.mjs --bench simpleqa --limit 20 --concurrency 5",
+    "bench:multihop": "node bench/run_public_benches.mjs --bench multihop --limit 20 --concurrency 5",
+    "deploy": "npx wrangler deploy"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

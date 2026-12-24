@@ -1,0 +1,61 @@
+name: CI Tests & Weekly Eval
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly on Monday at 14:00 UTC
+    - cron: '0 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run full zero-network test suite
+        run: npm test
+
+      - name: Check live eval secret availability
+        id: eval_env
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+            echo "has_openrouter=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_openrouter=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run structured benchmark suite
+        if: steps.eval_env.outputs.has_openrouter == 'true'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PARALLEL_API_KEY: ${{ secrets.PARALLEL_API_KEY }}
+          KEENABLE_API_KEY: ${{ secrets.KEENABLE_API_KEY }}
+          COURTLISTENER_API_TOKEN: ${{ secrets.COURTLISTENER_API_TOKEN }}
+          CONTACT_EMAIL: ${{ secrets.CONTACT_EMAIL }}
+        run: node bench/run_bench.mjs --suite structured --concurrency 4
+
+      - name: Upload benchmark results artifact
+        if: always() && steps.eval_env.outputs.has_openrouter == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: falconet-structured-eval-${{ github.run_number }}
+          path: bench/results/
+          if-no-files-found: warn
+          retention-days: 90

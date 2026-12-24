@@ -1,0 +1,44 @@
+name = "falconet"
+main = "src/mcp/http.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+CONTACT_EMAIL = "hello@falconet.dev"
+FALCONET_ALLOW_DEMO = "1"
+FALCONET_WEB_STRATEGY = "smart"
+FALCONET_PILOT_MODEL = "meta/muse-ember-1.1"
+FALCONET_DECISION_MODEL = "subquadratic/subq-snap-1.3"
+FALCONET_DECISION_FAST_MODEL = "liquid/d1.3"
+# Optional static/Pages L1 cartridge mirror override (used when R2/KV are not bound):
+# FALCONET_L1_BASE_URL = "https://l1.falconet.dev"
+# Optional rate-limit overrides (requests per minute):
+# FALCONET_DEMO_RATE_LIMIT = "12"
+# FALCONET_RATE_LIMIT = "60"
+
+# Ready-to-uncomment Cloudflare R2 bucket for optional Trueground L1 cartridges (`scripts/sync_l1_r2.mjs`):
+# [[r2_buckets]]
+# binding = "FALCONET_L1_BUCKET"
+# bucket_name = "falconet-l1"
+
+# Ready-to-uncomment Cloudflare KV namespaces for shared edge cache & API key lookup:
+# [[kv_namespaces]]
+# binding = "FALCONET_CACHE"
+# id = "REPLACE_WITH_FALCONET_CACHE_KV_ID"
+#
+# [[kv_namespaces]]
+# binding = "FALCONET_KEYS"
+# id = "REPLACE_WITH_FALCONET_KEYS_KV_ID"
+
+# Ready-to-uncomment Cloudflare Workers Analytics Engine dataset for usage & token savings telemetry:
+# [[analytics_engine_datasets]]
+# binding = "FALCONET_ANALYTICS"
+# dataset = "falconet_telemetry"
+
+# Set secrets via `npx wrangler secret put <KEY>`:
+#   OPENROUTER_API_KEY
+#   PARALLEL_API_KEY
+#   KEENABLE_API_KEY
+#   FALCONET_API_KEYS (optional comma-separated `token:tier` list; enables strict auth)
+#   GITHUB_TOKEN (optional)
+#   COURTLISTENER_API_TOKEN (optional)

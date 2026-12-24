@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to Falconet are documented here.
+
+## [0.1.0] - 2026-12-24
+
+### Added
+- Pure Web-standard ESM core engine with zero npm runtime dependencies (Node >= 20 and Cloudflare Workers compatible).
+- Single-tool default MCP server (`fast_verified_answer` supporting single `question` or concurrent `questions[]`, plus optional raw fallback tools via `FALCONET_EXPOSE_RAW_TOOLS=1`).
+- Universal BYOK LLM support across 6 backends: OpenRouter, OpenAI (Chat Completions and Responses API), Anthropic (native Messages API), Google Gemini (native `generateContent`), Ollama, and custom OpenAI-compatible servers.
+- Multi-provider System-1 Decision Gate (`FALCONET_DECISION_MODE=auto|decisions|llm|heuristic`) supporting OpenRouter `/api/v1/decisions` with model pinning aliases (`subq`, `liquid`, `liquid-ultra`, `jev`), custom `FALCONET_DECISIONS_URL`, LLM mode, and `<1ms` local heuristic + BM25 pruning.
+- 9 native web search providers: Parallel, Keenable (keyless `/v1/search/public` + auth failover), Exa, Tavily, Brave, Linkup, Perplexity Search, Serper, and self-hosted SearXNG.
+- 20 zero-key structured primary-data adapters (SEC EDGAR, Federal Register, Treasury Fiscal, USAspending, OSV, GitHub, npm/PyPI/crates.io, deps.dev, Hugging Face, OpenAlex, Crossref, arXiv, PubMed, Europe PMC, ClinicalTrials.gov, OpenFDA, World Bank, DBnomics, Wikidata, Wikipedia) plus optional CourtListener and Trueground L1 cartridges.
+- Deterministic `<5ms` grounding gate verifying verbatim quotes, canonical URLs, numeric grounding, SSRF protection, and `<untrusted-source>` prompt-injection fencing.
+- Cross-OS 1-command `setup` / `uninstall` CLI wiring Claude Code, Codex CLI, Cursor, Windsurf, and Gemini CLI with idempotent fenced `CLAUDE.md` / `AGENTS.md` primary-with-backup routing rules.
+- Production Cloudflare Worker Streamable HTTP endpoint (`POST`/`GET`/`DELETE /mcp`, `/v1/ask`, `/v1/search`, `/v1/stats`, `/health`) with auth tiers, BYOK headers, rate limiting, KV/Cache API edge caching, circuit breakers, and Analytics Engine telemetry.

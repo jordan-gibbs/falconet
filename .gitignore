@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+.wrangler/
+dist/
+bench/datasets/
+bench/results/
+*.log
+.DS_Store
+Thumbs.db
