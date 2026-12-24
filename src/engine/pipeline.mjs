@@ -874,7 +874,6 @@ export async function search({
           question: q,
           todayIso: fanOut.todayIso,
           candidates: fanOut.results,
-          apiKey: keys.openrouterKey,
           keys,
           maxKeep: Math.min(12, Math.max(1, maxResults)),
           minKeep: Math.min(3, fanOut.results.length),

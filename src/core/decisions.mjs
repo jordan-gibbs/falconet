@@ -56,10 +56,12 @@ export function normalizeDecisionModel(raw) {
   return DECISION_MODEL_ALIASES[s.toLowerCase()] || s;
 }
 
+const CANONICAL_OPENROUTER_ORIGIN = new URL(OPENROUTER_DECISIONS_URL).origin;
+
 function isOpenRouterDecisionsUrl(rawUrl) {
   try {
-    const host = new URL(String(rawUrl || OPENROUTER_DECISIONS_URL)).hostname.toLowerCase();
-    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+    const parsed = new URL(String(rawUrl || OPENROUTER_DECISIONS_URL));
+    return parsed.origin === CANONICAL_OPENROUTER_ORIGIN;
   } catch {
     return false;
   }

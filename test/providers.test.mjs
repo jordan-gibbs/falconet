@@ -18,7 +18,7 @@ import {
   routeQueryHeuristic,
   routeQueryWithDecisions,
 } from "../src/core/decisions.mjs";
-import { ask } from "../src/engine/pipeline.mjs";
+import { ask, search } from "../src/engine/pipeline.mjs";
 import { exaSearch } from "../src/search/exa.mjs";
 import { tavilySearch } from "../src/search/tavily.mjs";
 import { braveSearch } from "../src/search/brave.mjs";
@@ -949,59 +949,55 @@ test("Decision models honor pinning aliases (SubQ, Liquid, Jev), custom LS_DECIS
   assert.equal(fnKeys.decisionModel, "jev");
   assert.equal(fnKeys.searchProviders, "parallel,brave");
 
-  // 6. Strict credential isolation: custom FALCONET_DECISIONS_URL MUST NEVER receive OPENROUTER_API_KEY
-  const isolatedCalls = [];
-  const customWithoutDecKey = resolveRuntimeKeys({
-    OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
-    FALCONET_DECISIONS_URL: "https://decisions.example.internal/v1/decisions",
-    FALCONET_DECISION_MODEL: "subq",
-  });
-  await routeQueryWithDecisions({
-    question: "Apple FY2025 10-K revenue",
-    todayIso: "2026-12-24",
-    keys: customWithoutDecKey,
-    fetchImpl: async (url, init) => {
-      isolatedCalls.push({ stage: "route-nokey", url, headers: init.headers });
-      return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
-    },
-  });
-  await filterEvidenceWithDecisions({
-    question: "Apple FY2025 10-K revenue",
-    todayIso: "2026-12-24",
-    keys: customWithoutDecKey,
-    candidates: Array.from({ length: 6 }, (_, i) => ({
-      url: `https://example.org/${i}`,
-      title: `Doc ${i}`,
-      text: `Apple revenue fact ${i}`,
-    })),
-    fetchImpl: async (url, init) => {
-      isolatedCalls.push({ stage: "filter-nokey", url, headers: init.headers });
-      return jsonResponse({ model: "subq", answers: { s0: { noul: 0.9 }, s1: { noul: 0.8 } } });
-    },
-  });
-  assert.equal(isolatedCalls.length, 2);
-  for (const call of isolatedCalls) {
-    assert.equal("Authorization" in call.headers, false, `${call.stage} must not forward OPENROUTER_API_KEY`);
+  // 6. Strict credential isolation: ONLY canonical https://openrouter.ai origin receives OPENROUTER_API_KEY
+  const sampleCandidates = Array.from({ length: 6 }, (_, i) => ({
+    url: `https://example.org/${i}`,
+    title: `Doc ${i}`,
+    text: `Apple revenue fact ${i}`,
+  }));
+
+  const blockedUrls = [
+    "https://decisions.example.internal/v1/decisions",
+    "http://openrouter.ai/api/v1/decisions",
+    "http://openrouter.ai:8080/custom",
+    "https://openrouter.ai:8443/api/v1/decisions",
+    "https://openrouter.ai.evil.example/api/v1/decisions",
+  ];
+
+  for (const blockedUrl of blockedUrls) {
+    const seen = [];
+    const keysNoDedicated = resolveRuntimeKeys({
+      OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
+      FALCONET_DECISIONS_URL: blockedUrl,
+      FALCONET_DECISION_MODEL: "subq",
+    });
+    await routeQueryWithDecisions({
+      question: "Apple FY2025 10-K revenue",
+      todayIso: "2026-12-24",
+      keys: keysNoDedicated,
+      fetchImpl: async (url, init) => {
+        seen.push({ stage: "route", url, headers: init.headers });
+        return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
+      },
+    });
+    await filterEvidenceWithDecisions({
+      question: "Apple FY2025 10-K revenue",
+      todayIso: "2026-12-24",
+      keys: keysNoDedicated,
+      candidates: sampleCandidates,
+      fetchImpl: async (url, init) => {
+        seen.push({ stage: "filter", url, headers: init.headers });
+        return jsonResponse({ model: "subq", answers: { s0: { noul: 0.9 }, s1: { noul: 0.8 } } });
+      },
+    });
+    assert.equal(seen.length, 2, `expected route + filter calls for ${blockedUrl}`);
+    for (const call of seen) {
+      assert.equal("Authorization" in call.headers, false, `${call.stage} on ${blockedUrl} must not forward OPENROUTER_API_KEY`);
+    }
   }
 
-  // Dedicated FALCONET_DECISIONS_API_KEY IS forwarded, and spoofed openrouter.ai.evil.example never receives OPENROUTER_API_KEY
-  let spoofHeaders = null;
-  const spoofKeys = resolveRuntimeKeys({
-    OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
-    FALCONET_DECISIONS_URL: "https://openrouter.ai.evil.example/api/v1/decisions",
-  });
-  await routeQueryWithDecisions({
-    question: "Test spoof host",
-    todayIso: "2026-12-24",
-    keys: spoofKeys,
-    fetchImpl: async (_url, init) => {
-      spoofHeaders = init.headers;
-      return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
-    },
-  });
-  assert.equal("Authorization" in spoofHeaders, false);
-
-  let dedicatedHeaders = null;
+  // Dedicated FALCONET_DECISIONS_API_KEY IS forwarded on custom URLs (both route & filter), never OPENROUTER_API_KEY
+  const dedicatedSeen = [];
   const customWithDecKey = resolveRuntimeKeys({
     OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
     FALCONET_DECISIONS_URL: "https://decisions.example.internal/v1/decisions",
@@ -1012,9 +1008,153 @@ test("Decision models honor pinning aliases (SubQ, Liquid, Jev), custom LS_DECIS
     todayIso: "2026-12-24",
     keys: customWithDecKey,
     fetchImpl: async (_url, init) => {
-      dedicatedHeaders = init.headers;
+      dedicatedSeen.push(init.headers);
       return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
     },
   });
-  assert.equal(dedicatedHeaders.Authorization, "Bearer dec-dedicated-token");
+  await filterEvidenceWithDecisions({
+    question: "Test dedicated decision key",
+    todayIso: "2026-12-24",
+    keys: customWithDecKey,
+    candidates: sampleCandidates,
+    fetchImpl: async (_url, init) => {
+      dedicatedSeen.push(init.headers);
+      return jsonResponse({ model: "subq", answers: { s0: { noul: 0.9 }, s1: { noul: 0.8 } } });
+    },
+  });
+  assert.equal(dedicatedSeen.length, 2);
+  for (const h of dedicatedSeen) {
+    assert.equal(h.Authorization, "Bearer dec-dedicated-token");
+  }
+
+  // Canonical HTTPS https://openrouter.ai/api/v1/decisions DOES receive OPENROUTER_API_KEY (both route & filter)
+  const canonicalSeen = [];
+  const canonicalKeys = resolveRuntimeKeys({
+    OPENROUTER_API_KEY: "sk-or-canonical-ok",
+  });
+  await routeQueryWithDecisions({
+    question: "Test canonical OpenRouter origin",
+    todayIso: "2026-12-24",
+    keys: canonicalKeys,
+    fetchImpl: async (url, init) => {
+      canonicalSeen.push({ url, auth: init.headers.Authorization });
+      return jsonResponse({ model: "liquid/d1.3-ultra", answers: { needs_web: { noul: 0.9 } } });
+    },
+  });
+  await filterEvidenceWithDecisions({
+    question: "Test canonical OpenRouter origin",
+    todayIso: "2026-12-24",
+    keys: canonicalKeys,
+    candidates: sampleCandidates,
+    fetchImpl: async (url, init) => {
+      canonicalSeen.push({ url, auth: init.headers.Authorization });
+      return jsonResponse({ model: "subquadratic/subq-snap-1.3", answers: { s0: { noul: 0.9 }, s1: { noul: 0.8 } } });
+    },
+  });
+  assert.equal(canonicalSeen.length, 2);
+  for (const c of canonicalSeen) {
+    assert.equal(c.url, "https://openrouter.ai/api/v1/decisions");
+    assert.equal(c.auth, "Bearer sk-or-canonical-ok");
+  }
+
+  // 7. End-to-end search() regression test: >4 results + custom FALCONET_DECISIONS_URL never leaks OPENROUTER_API_KEY in Gate 1 or Gate 2
+  const makeExaSixResults = () =>
+    jsonResponse({
+      results: Array.from({ length: 6 }, (_, i) => ({
+        url: `https://docs.example.org/item-${i}`,
+        title: `Cloudflare D1 Fact ${i}`,
+        publishedDate: "2026-06-15",
+        highlights: [`Cloudflare D1 Workers Paid limit item ${i} details and metrics.`],
+      })),
+    });
+
+  const prevOr = process.env.OPENROUTER_API_KEY;
+  const prevPar = process.env.PARALLEL_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  delete process.env.PARALLEL_API_KEY;
+  try {
+    // 7a. Custom URL with NO dedicated decision key -> 0 Authorization headers across Gate 1 & Gate 2
+    const searchNoKeyCalls = [];
+    const searchResNoKey = await search({
+      query: "Cloudflare D1 Workers Paid limits",
+      maxResults: 6,
+      env: {
+        OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
+        EXA_API_KEY: "exa-test-key",
+        FALCONET_SEARCH_PROVIDERS: "exa",
+        FALCONET_DECISIONS_URL: "https://decisions.example.internal/v1/decisions",
+      },
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        if (s.includes("api.exa.ai/search")) return makeExaSixResults();
+        if (s.includes("decisions.example.internal")) {
+          searchNoKeyCalls.push({ url: s, headers: init.headers });
+          return jsonResponse({
+            model: "subq",
+            answers: {
+              needs_web: { noul: 0.95 },
+              recency_critical: { noul: 0.8 },
+              depth: { choice: "standard", confidence: 0.85 },
+              s0: { noul: 0.9 },
+              s1: { noul: 0.85 },
+              s2: { noul: 0.8 },
+              s3: { noul: 0.75 },
+              s4: { noul: 0.7 },
+              s5: { noul: 0.65 },
+            },
+          });
+        }
+        return jsonResponse({ results: [] });
+      },
+    });
+    assert.equal(searchResNoKey.ok, true);
+    assert.equal(searchNoKeyCalls.length, 2, "expected both Gate 1 and Gate 2 calls from search()");
+    for (const c of searchNoKeyCalls) {
+      assert.equal("Authorization" in c.headers, false, "search() must never forward OPENROUTER_API_KEY to custom decisions URL");
+    }
+
+    // 7b. Custom URL WITH dedicated decision key -> both Gate 1 & Gate 2 send dedicated token, never OPENROUTER_API_KEY
+    const searchDedCalls = [];
+    const searchResDed = await search({
+      query: "Cloudflare D1 Workers Paid limits",
+      maxResults: 6,
+      env: {
+        OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
+        EXA_API_KEY: "exa-test-key",
+        FALCONET_SEARCH_PROVIDERS: "exa",
+        FALCONET_DECISIONS_URL: "https://decisions.example.internal/v1/decisions",
+        FALCONET_DECISIONS_API_KEY: "dec-search-secret",
+      },
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        if (s.includes("api.exa.ai/search")) return makeExaSixResults();
+        if (s.includes("decisions.example.internal")) {
+          searchDedCalls.push({ url: s, headers: init.headers });
+          return jsonResponse({
+            model: "subq",
+            answers: {
+              needs_web: { noul: 0.95 },
+              recency_critical: { noul: 0.8 },
+              depth: { choice: "standard", confidence: 0.85 },
+              s0: { noul: 0.9 },
+              s1: { noul: 0.85 },
+              s2: { noul: 0.8 },
+              s3: { noul: 0.75 },
+              s4: { noul: 0.7 },
+              s5: { noul: 0.65 },
+            },
+          });
+        }
+        return jsonResponse({ results: [] });
+      },
+    });
+    assert.equal(searchResDed.ok, true);
+    assert.equal(searchDedCalls.length, 2, "expected both Gate 1 and Gate 2 calls from search() with dedicated key");
+    for (const c of searchDedCalls) {
+      assert.equal(c.headers.Authorization, "Bearer dec-search-secret");
+    }
+  } finally {
+    if (prevOr !== undefined) process.env.OPENROUTER_API_KEY = prevOr;
+    if (prevPar !== undefined) process.env.PARALLEL_API_KEY = prevPar;
+  }
 });
