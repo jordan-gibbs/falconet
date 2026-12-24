@@ -241,7 +241,6 @@ export async function wideFanOut({
       ? routeQueryWithDecisions({
           question,
           todayIso,
-          apiKey: keys.decisionsApiKey || keys.openrouterKey,
           keys,
           timeoutMs: 1600,
           fetchImpl,

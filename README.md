@@ -78,7 +78,7 @@ flowchart LR
 5. **Production Hardening (Local Node + Cloudflare Workers):**
    - Auth & quotas (`src/core/auth.mjs`): Bearer API keys (`FALCONET_API_KEYS` / KV `FALCONET_KEYS`), BYOK header pass-through (`X-OpenRouter-Key`, `X-Parallel-Key`, `X-Keenable-Key`), demo mode (`FALCONET_ALLOW_DEMO=1`), sliding-window rate limits, and payload bounds.
    - Shared edge cache (`src/core/cache.mjs`): Isolate RAM + Cloudflare KV (`FALCONET_CACHE`) / Cache API write-through.
-   - Telemetry & resilience (`src/core/telemetry.mjs`): Per-provider 60s circuit breakers, Cloudflare Analytics Engine hook (`FALCONET_ANALYTICS`), `/v1/stats`, and inline frontier-token savings receipts (`X-Falconet-Tokens-Saved`, `saved~21.6k_tok`).
+   - Telemetry & resilience (`src/core/telemetry.mjs`): Per-provider 60s circuit breakers, Cloudflare Analytics Engine hook (`FALCONET_ANALYTICS`), `/v1/stats`, and inline integrated-agent token savings receipts (`X-Falconet-Tokens-Saved`, `saved~9.2k_tok`).
    - Full Streamable HTTP MCP (`POST/GET/DELETE /mcp` with `Mcp-Session-Id`) and dual-framing stdio MCP (`newline` + LSP `Content-Length`, concurrent frames, clean EOF exit).
 
 ---

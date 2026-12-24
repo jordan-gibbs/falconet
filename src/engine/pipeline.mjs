@@ -295,7 +295,6 @@ export async function ask({
           question: q,
           todayIso,
           candidates: fanOut.results,
-          apiKey: keys.decisionsApiKey || keys.openrouterKey,
           keys,
           maxKeep,
           minKeep: Math.min(5, fanOut.results.length),

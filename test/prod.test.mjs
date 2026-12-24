@@ -179,6 +179,7 @@ test("estimateFrontierSavings and SessionMetrics compute positive savings and tr
   assert.equal(typeof savings.frontier_tokens_saved_est, "number");
   assert.equal(typeof savings.frontier_usd_saved_est, "number");
   assert.equal(typeof savings.net_usd_saved_est, "number");
+  assert.equal(savings.frontier_tokens_saved_est, 9221);
   assert.ok(savings.frontier_tokens_saved_est > 0);
   assert.ok(savings.frontier_usd_saved_est > 0);
   assert.ok(savings.net_usd_saved_est > 0);

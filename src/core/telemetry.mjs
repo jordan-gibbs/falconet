@@ -5,7 +5,12 @@
  * Compatible with Node >= 20 and Cloudflare Workers (zero npm deps).
  */
 
+// Measured full-session Claude Opus 5.5 benchmarks on naive-hard20:
+//   - Baseline web_10:             22,449 total agent tokens ($0.1072/q)
+//   - Integrated Opus + Falconet:  13,228 total agent tokens ($0.0803/q; ~800 payload + ~12,428 caller overhead)
+//   - Measured integrated savings:  9,221 tokens/query (41.1%)
 export const DEFAULT_BASELINE_TOKENS_PER_QUERY = 22449;
+export const DEFAULT_CALLER_OVERHEAD_TOKENS_PER_QUERY = 12428;
 export const DEFAULT_BASELINE_USD_PER_QUERY = 0.1072;
 
 /**
@@ -94,23 +99,27 @@ export const defaultBreakers = new CircuitBreaker({
 });
 
 /**
- * Computes conservative honest savings against the recorded Opus 5.5 `web_10` baseline
- * (22,449 tokens, $0.1072/query).
+ * Computes conservative integrated-agent savings against the recorded Opus 5.5 `web_10` baseline
+ * (22,449 total tokens, $0.1072/query) accounting for measured caller-agent overhead
+ * (12,428 non-payload tokens/query -> 13,228 total integrated tokens = 9,221 tokens / 41.1% saved at ~800 payload tokens).
  */
 export function estimateFrontierSavings({
   returnedTokens = 800,
   batchCount = 1,
   baselineTokensPerQuery = DEFAULT_BASELINE_TOKENS_PER_QUERY,
+  callerOverheadTokensPerQuery = DEFAULT_CALLER_OVERHEAD_TOKENS_PER_QUERY,
   baselineUsdPerQuery = DEFAULT_BASELINE_USD_PER_QUERY,
   cogsUsd = 0,
 } = {}) {
   const count = Math.max(1, Number(batchCount || 1));
   const returned = Math.max(0, Number(returnedTokens || 0));
   const baseTokens = Math.max(1, Number(baselineTokensPerQuery || DEFAULT_BASELINE_TOKENS_PER_QUERY)) * count;
+  const callerOverhead = Math.max(0, Number(callerOverheadTokensPerQuery ?? DEFAULT_CALLER_OVERHEAD_TOKENS_PER_QUERY)) * count;
   const baseUsd = Math.max(0, Number(baselineUsdPerQuery || DEFAULT_BASELINE_USD_PER_QUERY)) * count;
   const cogs = Math.max(0, Number(cogsUsd || 0));
 
-  const tokensSaved = Math.max(0, Math.round(baseTokens - returned));
+  const integratedTokens = callerOverhead + returned;
+  const tokensSaved = Math.max(0, Math.round(baseTokens - integratedTokens));
   const savedRatio = tokensSaved / baseTokens;
   const frontierUsdSaved = baseUsd * savedRatio;
   const netUsdSaved = frontierUsdSaved - cogs;

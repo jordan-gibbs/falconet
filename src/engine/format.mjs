@@ -1,11 +1,11 @@
 /**
  * Ultra-Dense, Token-Compressed Formatter (`src/engine/format.mjs`).
  *
- * Designs the response returned to the calling frontier agent so it consumes ~450-1,200 tokens
- * instead of 22,000-49,000 raw web search tokens (a 93-97% caller token reduction!), while
- * fencing all web/API-derived evidence inside `<untrusted-source>` tags.
+ * Compresses multi-source retrieval into a ~500-900 token quote-verified payload
+ * (cutting measured integrated Claude Opus 5.5 session tokens by ~41.1% vs raw web loops),
+ * while fencing all web/API-derived evidence inside `<untrusted-source>` tags.
  */
-import { DEFAULT_BASELINE_TOKENS_PER_QUERY } from "../core/telemetry.mjs";
+import { DEFAULT_BASELINE_TOKENS_PER_QUERY, estimateFrontierSavings } from "../core/telemetry.mjs";
 import { clipText, estimateTokens, fenceUntrusted, stripEmDashes } from "../core/utils.mjs";
 
 // Conservative honest baseline against recorded Opus 5.5 web_10 search (22,449 tokens/query)
@@ -79,7 +79,10 @@ export function formatAskForAgent(result, { showSavings = true } = {}) {
 
   const draft = `${headerStatus}\n${fencedBody}`;
   const returnedTokens = estimateTokens(draft) + 32;
-  const estSaved = savedFromTelemetry > 0 ? savedFromTelemetry : Math.max(0, BASELINE_FRONTIER_WEB_TOKENS - returnedTokens);
+  const estSaved =
+    savedFromTelemetry > 0
+      ? savedFromTelemetry
+      : estimateFrontierSavings({ returnedTokens, batchCount: 1 }).frontier_tokens_saved_est;
   const estPct = Math.round((estSaved / BASELINE_FRONTIER_WEB_TOKENS) * 100);
 
   const footerParts = [
@@ -91,7 +94,7 @@ export function formatAskForAgent(result, { showSavings = true } = {}) {
     `returned_tok~${returnedTokens}`,
   ];
   if (showSavings) {
-    footerParts.push(`est_caller_tokens_saved~${estSaved.toLocaleString("en-US")} (${estPct}%)`);
+    footerParts.push(`est_agent_tokens_saved~${estSaved.toLocaleString("en-US")} (${estPct}%)`);
   }
   const footer = footerParts.join(" | ") + "]";
 
@@ -160,8 +163,12 @@ export function formatBatchAskForAgent(batchResult, { showSavings = true } = {})
 
   const draft = `${header}\n${fenced}`;
   const retTok = estimateTokens(draft) + 32;
-  const baseline = BASELINE_FRONTIER_WEB_TOKENS * Math.max(1, items.length);
-  const estSaved = savedFromTelemetry > 0 ? savedFromTelemetry : Math.max(0, baseline - retTok);
+  const count = Math.max(1, items.length);
+  const baseline = BASELINE_FRONTIER_WEB_TOKENS * count;
+  const estSaved =
+    savedFromTelemetry > 0
+      ? savedFromTelemetry
+      : estimateFrontierSavings({ returnedTokens: retTok, batchCount: count }).frontier_tokens_saved_est;
   const estPct = Math.round((estSaved / baseline) * 100);
   const footerParts = [
     `[telemetry: wall=${t.total_ms ?? 0}ms`,
@@ -170,7 +177,7 @@ export function formatBatchAskForAgent(batchResult, { showSavings = true } = {})
     `returned_tok~${retTok}`,
   ];
   if (showSavings) {
-    footerParts.push(`est_caller_tokens_saved~${estSaved.toLocaleString("en-US")} (${estPct}%)`);
+    footerParts.push(`est_agent_tokens_saved~${estSaved.toLocaleString("en-US")} (${estPct}%)`);
   }
   const footer = footerParts.join(" | ") + "]";
   return `${draft}\n${footer}`;

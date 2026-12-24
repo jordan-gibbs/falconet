@@ -948,4 +948,73 @@ test("Decision models honor pinning aliases (SubQ, Liquid, Jev), custom LS_DECIS
   assert.equal(fnKeys.llmProvider, "anthropic");
   assert.equal(fnKeys.decisionModel, "jev");
   assert.equal(fnKeys.searchProviders, "parallel,brave");
+
+  // 6. Strict credential isolation: custom FALCONET_DECISIONS_URL MUST NEVER receive OPENROUTER_API_KEY
+  const isolatedCalls = [];
+  const customWithoutDecKey = resolveRuntimeKeys({
+    OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
+    FALCONET_DECISIONS_URL: "https://decisions.example.internal/v1/decisions",
+    FALCONET_DECISION_MODEL: "subq",
+  });
+  await routeQueryWithDecisions({
+    question: "Apple FY2025 10-K revenue",
+    todayIso: "2026-12-24",
+    keys: customWithoutDecKey,
+    fetchImpl: async (url, init) => {
+      isolatedCalls.push({ stage: "route-nokey", url, headers: init.headers });
+      return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
+    },
+  });
+  await filterEvidenceWithDecisions({
+    question: "Apple FY2025 10-K revenue",
+    todayIso: "2026-12-24",
+    keys: customWithoutDecKey,
+    candidates: Array.from({ length: 6 }, (_, i) => ({
+      url: `https://example.org/${i}`,
+      title: `Doc ${i}`,
+      text: `Apple revenue fact ${i}`,
+    })),
+    fetchImpl: async (url, init) => {
+      isolatedCalls.push({ stage: "filter-nokey", url, headers: init.headers });
+      return jsonResponse({ model: "subq", answers: { s0: { noul: 0.9 }, s1: { noul: 0.8 } } });
+    },
+  });
+  assert.equal(isolatedCalls.length, 2);
+  for (const call of isolatedCalls) {
+    assert.equal("Authorization" in call.headers, false, `${call.stage} must not forward OPENROUTER_API_KEY`);
+  }
+
+  // Dedicated FALCONET_DECISIONS_API_KEY IS forwarded, and spoofed openrouter.ai.evil.example never receives OPENROUTER_API_KEY
+  let spoofHeaders = null;
+  const spoofKeys = resolveRuntimeKeys({
+    OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
+    FALCONET_DECISIONS_URL: "https://openrouter.ai.evil.example/api/v1/decisions",
+  });
+  await routeQueryWithDecisions({
+    question: "Test spoof host",
+    todayIso: "2026-12-24",
+    keys: spoofKeys,
+    fetchImpl: async (_url, init) => {
+      spoofHeaders = init.headers;
+      return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
+    },
+  });
+  assert.equal("Authorization" in spoofHeaders, false);
+
+  let dedicatedHeaders = null;
+  const customWithDecKey = resolveRuntimeKeys({
+    OPENROUTER_API_KEY: "sk-or-DO-NOT-LEAK",
+    FALCONET_DECISIONS_URL: "https://decisions.example.internal/v1/decisions",
+    FALCONET_DECISIONS_API_KEY: "dec-dedicated-token",
+  });
+  await routeQueryWithDecisions({
+    question: "Test dedicated decision key",
+    todayIso: "2026-12-24",
+    keys: customWithDecKey,
+    fetchImpl: async (_url, init) => {
+      dedicatedHeaders = init.headers;
+      return jsonResponse({ model: "subq", answers: { needs_web: { noul: 0.9 } } });
+    },
+  });
+  assert.equal(dedicatedHeaders.Authorization, "Bearer dec-dedicated-token");
 });

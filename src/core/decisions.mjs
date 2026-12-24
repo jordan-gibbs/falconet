@@ -56,6 +56,15 @@ export function normalizeDecisionModel(raw) {
   return DECISION_MODEL_ALIASES[s.toLowerCase()] || s;
 }
 
+function isOpenRouterDecisionsUrl(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl || OPENROUTER_DECISIONS_URL)).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
 export function resolveDecisionModels(kind = "filter", keys = null, overrideModels = null) {
   const baseChain = kind === "routing" ? DECISION_ROUTING_CHAIN : DECISION_FILTER_CHAIN;
   if (Array.isArray(overrideModels) && overrideModels.length > 0) {
@@ -86,7 +95,7 @@ export async function runDecisions({
   fetchImpl = fetch,
 }) {
   const targetUrl = String(url || OPENROUTER_DECISIONS_URL).trim() || OPENROUTER_DECISIONS_URL;
-  const isOpenRouter = /openrouter\.ai/i.test(targetUrl);
+  const isOpenRouter = isOpenRouterDecisionsUrl(targetUrl);
   const cleanKey = String(apiKey || "").trim();
   if ((isOpenRouter && !cleanKey) || !state || !questions || Object.keys(questions).length === 0) {
     return { ok: false, answers: {}, model: null, elapsed_ms: 0, cost_usd: 0, input_tokens: 0, error: "missing_inputs" };
@@ -601,8 +610,12 @@ export async function routeQueryWithDecisions({
   }
 
   const targetUrl = String(url || keys?.decisionsUrl || OPENROUTER_DECISIONS_URL).trim() || OPENROUTER_DECISIONS_URL;
-  const effectiveApiKey = apiKey || keys?.decisionsApiKey || keys?.openrouterKey || "";
-  const hasCustomUrl = Boolean(url || keys?.decisionsUrl);
+  const isOpenRouterTarget = isOpenRouterDecisionsUrl(targetUrl);
+  const hasCustomUrl = Boolean(url || keys?.decisionsUrl) && !isOpenRouterTarget;
+  // Strictly isolate credentials by target endpoint: never forward OPENROUTER_API_KEY to a custom/third-party URL
+  const effectiveApiKey = isOpenRouterTarget
+    ? (apiKey || keys?.decisionsApiKey || keys?.openrouterKey || "")
+    : (apiKey || keys?.decisionsApiKey || "");
   if (!effectiveApiKey && !hasCustomUrl) {
     return routeQueryHeuristic(question, todayIso);
   }
@@ -791,8 +804,12 @@ export async function filterEvidenceWithDecisions({
   }
 
   const targetUrl = String(url || keys?.decisionsUrl || OPENROUTER_DECISIONS_URL).trim() || OPENROUTER_DECISIONS_URL;
-  const effectiveApiKey = apiKey || keys?.decisionsApiKey || keys?.openrouterKey || "";
-  const hasCustomUrl = Boolean(url || keys?.decisionsUrl);
+  const isOpenRouterTarget = isOpenRouterDecisionsUrl(targetUrl);
+  const hasCustomUrl = Boolean(url || keys?.decisionsUrl) && !isOpenRouterTarget;
+  // Strictly isolate credentials by target endpoint: never forward OPENROUTER_API_KEY to a custom/third-party URL
+  const effectiveApiKey = isOpenRouterTarget
+    ? (apiKey || keys?.decisionsApiKey || keys?.openrouterKey || "")
+    : (apiKey || keys?.decisionsApiKey || "");
   if (!effectiveApiKey && !hasCustomUrl) {
     return filterEvidenceHeuristic({ question, candidates, maxKeep, minKeep, keepThreshold });
   }
