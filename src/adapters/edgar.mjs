@@ -113,10 +113,10 @@ const GAAP_METRICS = [
   {
     label: "Revenue",
     concepts: [
-      "RevenueFromContractWithCustomerExcludingAssessedTax",
       "Revenues",
-      "SalesRevenueNet",
+      "RevenueFromContractWithCustomerExcludingAssessedTax",
       "RevenueFromContractWithCustomerIncludingAssessedTax",
+      "SalesRevenueNet",
     ],
   },
   { label: "Net Income", concepts: ["NetIncomeLoss"] },
@@ -198,28 +198,40 @@ export function extractRecentFacts(companyFacts) {
   let latestFiled = "";
 
   for (const metric of GAAP_METRICS) {
-    let entries = [];
+    // Evaluate all candidate GAAP concepts for this metric and choose the one with the
+    // most recent annual period (tie-breaking by priority order in `metric.concepts`, so
+    // `Revenues` beats `RevenueFromContractWithCustomerExcludingAssessedTax` when both are current,
+    // while stale legacy tags never shadow newer ASC 606 tags).
+    let annual = [];
+    let bestLatestEnd = "";
     for (const concept of metric.concepts) {
       const node = usGaap[concept];
       if (!node?.units) continue;
       const unitArr = metric.unit
         ? node.units[metric.unit]
         : node.units.USD || Object.values(node.units)[0];
-      if (Array.isArray(unitArr) && unitArr.length) {
-        entries = unitArr;
-        break;
+      if (!Array.isArray(unitArr) || !unitArr.length) continue;
+
+      const filtered = unitArr
+        .filter((e) => /^(10-K|20-F|40-F)$/i.test(String(e.form || "")) && e.val !== undefined)
+        .filter((e) => {
+          if (!e.start || !e.end) return true; // instant balance-sheet metric
+          const days = (Date.parse(e.end) - Date.parse(e.start)) / 86_400_000;
+          return days >= 300; // full fiscal year duration (avoid quarterly slices inside 10-K)
+        });
+      if (!filtered.length) continue;
+
+      let conceptLatestEnd = "";
+      for (const row of filtered) {
+        const endStr = String(row.end || "");
+        if (endStr > conceptLatestEnd) conceptLatestEnd = endStr;
+      }
+      if (!annual.length || conceptLatestEnd > bestLatestEnd) {
+        annual = filtered;
+        bestLatestEnd = conceptLatestEnd;
       }
     }
-    if (!entries.length) continue;
-
-    // Keep official 10-K / 20-F / 40-F annual filings (full fiscal year duration or balance-sheet instant).
-    const annual = entries
-      .filter((e) => /^(10-K|20-F|40-F)$/i.test(String(e.form || "")) && e.val !== undefined)
-      .filter((e) => {
-        if (!e.start || !e.end) return true; // instant balance-sheet metric
-        const days = (Date.parse(e.end) - Date.parse(e.start)) / 86_400_000;
-        return days >= 300; // full fiscal year duration (avoid quarterly slices inside 10-K)
-      });
+    if (!annual.length) continue;
 
     // Group all filings (original + comparative) by reporting period end date.
     const byPeriod = new Map();

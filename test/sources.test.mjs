@@ -596,16 +596,26 @@ test("Source hardening: workspace sources opt-in, core secret denylist, local_do
   assert.ok(hdCompRev.includes("FY2025 (ended 2026-02-01"), `got: ${hdCompRev}`);
   assert.ok(hdCompRev.includes("FY2024 (ended 2025-02-02"), `got: ${hdCompRev}`);
 
-  // Walmart cross-calendar fiscal year: FY2026 ended 2026-01-31 (frame=CY2025) and FY2025 ended 2025-01-31
+  // Walmart: prefer current `Revenues` (total revenues $713.16B) over net sales ($706.41B) on same end date,
+  // while stale `Revenues` (e.g. Apple 2018) never shadows current ASC 606 tag.
   const wmtFacts = extractRecentFacts({
     facts: {
       "us-gaap": {
+        Revenues: {
+          units: {
+            USD: [
+              { form: "10-K", fy: 2026, start: "2024-02-01", end: "2025-01-31", filed: "2026-03-13", val: 680985000000, frame: "CY2024" },
+              { form: "10-K", fy: 2025, start: "2024-02-01", end: "2025-01-31", filed: "2025-03-14", val: 680985000000 },
+              { form: "10-K", fy: 2026, start: "2025-02-01", end: "2026-01-31", filed: "2026-03-13", val: 713163000000, frame: "CY2025" },
+            ],
+          },
+        },
         RevenueFromContractWithCustomerExcludingAssessedTax: {
           units: {
             USD: [
               { form: "10-K", fy: 2026, start: "2024-02-01", end: "2025-01-31", filed: "2026-03-13", val: 674538000000, frame: "CY2024" },
               { form: "10-K", fy: 2025, start: "2024-02-01", end: "2025-01-31", filed: "2025-03-14", val: 674538000000 },
-              { form: "10-K", fy: 2026, start: "2025-02-01", end: "2026-01-31", filed: "2026-03-13", val: 706406000000, frame: "CY2025" },
+              { form: "10-K", fy: 2026, start: "2025-02-01", end: "2026-01-31", filed: "2026-03-13", val: 706413000000, frame: "CY2025" },
             ],
           },
         },
@@ -613,6 +623,23 @@ test("Source hardening: workspace sources opt-in, core secret denylist, local_do
     },
   });
   const wmtRev = wmtFacts.lines.find((l) => l.startsWith("Revenue:")) || "";
-  assert.ok(wmtRev.includes("FY2026 (ended 2026-01-31"), `Walmart period ending 2026-01-31 must be FY2026, got: ${wmtRev}`);
-  assert.ok(wmtRev.includes("FY2025 (ended 2025-01-31"), `Walmart period ending 2025-01-31 must be FY2025, got: ${wmtRev}`);
+  assert.ok(wmtRev.includes("FY2026 (ended 2026-01-31") && wmtRev.includes("$713.16B"), `Walmart FY2026 must report total Revenues $713.16B, got: ${wmtRev}`);
+  assert.ok(wmtRev.includes("FY2025 (ended 2025-01-31") && wmtRev.includes("$680.99B"), `Walmart FY2025 must report total Revenues $680.99B, got: ${wmtRev}`);
+
+  const staleRevenuesTest = extractRecentFacts({
+    facts: {
+      "us-gaap": {
+        Revenues: {
+          units: {
+            USD: [{ form: "10-K", fy: 2018, start: "2017-10-01", end: "2018-09-29", filed: "2018-11-05", val: 265595000000 }],
+          },
+        },
+        RevenueFromContractWithCustomerExcludingAssessedTax: {
+          units: { USD: appleRows },
+        },
+      },
+    },
+  });
+  const staleRev = staleRevenuesTest.lines.find((l) => l.startsWith("Revenue:")) || "";
+  assert.ok(staleRev.includes("FY2026 (ended 2026-09-26") && staleRev.includes("$478.83B"), `stale Revenues must never shadow current ASC 606 tag, got: ${staleRev}`);
 });
