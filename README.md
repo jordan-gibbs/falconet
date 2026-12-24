@@ -82,16 +82,19 @@ Falconet was evaluated on a stratified 100-question sample of [Google DeepMind S
 | Tavily + GPT-5.6 Sol | [Parallel Benchmarks](https://parallel.ai/benchmarks) (Sept 2026) | `n=100` | 92.0% | $61.30 | Frontier reasoning agent loop |
 | Gemini 2.5 Pro (closed-book, no search) | [arXiv:2509.07968](https://arxiv.org/abs/2509.07968) | `n=1,000` | 55.6 F1 | - | Parametric knowledge baseline |
 
-### 3. Multi-Hop Retrieval (Google FRAMES) & Structured Primary APIs
+### 3. Multi-Hop Retrieval (Google FRAMES)
 
-Evaluated with `--no-l1`, `FALCONET_BLOCK_BENCHMARK_LEAKS=1`, and cross-vendor `openai/gpt-6.1-terra` grading (`0` detected benchmark URLs among `1,236` vetted source URLs on FRAMES; `2` blocked pre-synthesis). Note that URL-list auditing confirms no detected benchmark domain remained in the vetted set, and cannot exclude copied Q&A text hosted on unlisted third-party pages.
+Evaluated with `--no-l1`, `FALCONET_BLOCK_BENCHMARK_LEAKS=1`, and cross-vendor `openai/gpt-6.1-terra` grading (`0` detected benchmark URLs among `1,236` vetted source URLs; `2` blocked pre-synthesis). Note that URL-list auditing confirms no detected benchmark domain remained in the vetted set, and cannot exclude copied Q&A text hosted on unlisted third-party pages.
 
-| Benchmark / System | Source | Sample | Accuracy / F1 | p50 Wall | Avg Cost | Ret. Tokens | Quotes Verified |
+| System | Source | Sample | Accuracy / F1 | p50 Wall | Avg Cost | Ret. Tokens | Quotes Verified |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Falconet FRAMES (`deep`, `dual`, `Ember 1.1` + `Gemini 3.8 Flash`)** | **This repo** | `n=100` | **84.0%** (`84.85` F1) | 18.59s | $0.02100 | 616 | 98.1% |
+| **Falconet (`deep`, `dual`, `Ember 1.1` + `Gemini 3.8 Flash`)** | **This repo** | `n=100` | **84.0%** (`84.85` F1) | 18.59s | $0.02100 | 616 | 98.1% |
 | Google FRAMES multi-step RAG pipeline | [arXiv:2409.12941](https://arxiv.org/abs/2409.12941) | `n=824` | 66.0% | - | - | - | - |
 | Google FRAMES baseline (no retrieval) | [arXiv:2409.12941](https://arxiv.org/abs/2409.12941) | `n=824` | 40.0% | - | - | - | - |
-| **Falconet Structured Primary-Data (`auto`, `smart`)** | **This repo** | `n=16` | **87.5%** (100% routing) | 4.35s | $0.00167 | 701 | 100.0% |
+
+### 4. Structured Primary-Data Suite (`bench/structured_eval.jsonl`)
+
+`16` live questions across `15` distinct expected zero-key primary APIs (`auto` / `smart`, default runtime with optional local cache enabled on 3 of 16 rows, graded with `typesafe/jev-1.14` / `liquid/d1.3-ultra` rubric + keyword match): **`14/16` (`87.5%`) passed**, **`16/16` (`100%`) adapter routing hits**, **`4.35s` p50**, **`$0.00167/query`**, **`701` returned tokens**, **`100.0%` quotes verified**.
 
 ---
 
