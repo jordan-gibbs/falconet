@@ -517,7 +517,14 @@ test("Source hardening: workspace sources opt-in, core secret denylist, local_do
   assert.equal(ghUrls.some((u) => u.includes("/repos/..")), false, "GitHub adapter must never traverse /repos/..");
   assert.equal(ghUrls.some((u) => u.includes("/user")), false, "GitHub adapter must never traverse to /user");
 
-  // 4. edgar.mjs: comparative prior-year row (end=2025-09-27 inside FY2026 10-K) is labeled FY2025, not FY2026
+  // 4. edgar.mjs: comparative prior-year rows preserve true reporting fiscal year across Apple, Home Depot, and Walmart (order-independent)
+  const { extractRecentFacts } = await import("../src/adapters/edgar.mjs");
+
+  const appleRows = [
+    { form: "10-K", fy: 2025, start: "2024-09-29", end: "2025-09-27", filed: "2025-10-31", val: 416161000000 },
+    { form: "10-K", fy: 2026, start: "2024-09-29", end: "2025-09-27", filed: "2026-11-03", val: 416161000000, frame: "CY2025" },
+    { form: "10-K", fy: 2026, start: "2025-09-28", end: "2026-09-26", filed: "2026-11-03", val: 478834000000, frame: "CY2026" },
+  ];
   const edgarRes = await searchEdgar({
     query: "What was Apple ($AAPL) FY2025 total revenue in its Form 10-K?",
     fetchImpl: async (url) => {
@@ -531,13 +538,7 @@ test("Source hardening: workspace sources opt-in, core secret denylist, local_do
           facts: {
             "us-gaap": {
               RevenueFromContractWithCustomerExcludingAssessedTax: {
-                units: {
-                  USD: [
-                    { form: "10-K", fy: 2025, end: "2025-09-27", filed: "2025-10-31", val: 416161000000, frame: "CY2025" },
-                    { form: "10-K", fy: 2026, end: "2025-09-27", filed: "2026-10-30", val: 416161000000, frame: "CY2025" },
-                    { form: "10-K", fy: 2026, end: "2026-09-26", filed: "2026-10-30", val: 452000000000, frame: "CY2026" },
-                  ],
-                },
+                units: { USD: appleRows },
               },
             },
           },
@@ -550,5 +551,68 @@ test("Source hardening: workspace sources opt-in, core secret denylist, local_do
   const factsDoc = edgarRes.results.find((r) => r.url.includes("CIK=0000320193"));
   assert.ok(factsDoc, "expected XBRL companyfacts result");
   assert.ok(factsDoc.text.includes("FY2025 (ended 2025-09-27") && factsDoc.text.includes("$416.16B"), `expected FY2025 label for $416.16B, got: ${factsDoc.text}`);
-  assert.ok(factsDoc.text.includes("FY2026 (ended 2026-09-26") && factsDoc.text.includes("$452.00B"), `expected FY2026 label for $452.00B, got: ${factsDoc.text}`);
+  assert.ok(factsDoc.text.includes("FY2026 (ended 2026-09-26") && factsDoc.text.includes("$478.83B"), `expected FY2026 label for $478.83B, got: ${factsDoc.text}`);
+
+  // Home Depot cross-calendar fiscal year: FY2024 ended 2025-02-02 (original fy=2024 + comparative fy=2025, frame=CY2024)
+  // Must resolve to FY2024 regardless of input order!
+  const hdOriginal = { form: "10-K", fy: 2024, start: "2024-01-29", end: "2025-02-02", filed: "2025-03-21", val: 159514000000 };
+  const hdComparative = { form: "10-K", fy: 2025, start: "2024-01-29", end: "2025-02-02", filed: "2026-03-18", val: 159514000000, frame: "CY2024" };
+  const hdFy2025 = { form: "10-K", fy: 2025, start: "2025-02-03", end: "2026-02-01", filed: "2026-03-18", val: 164683000000, frame: "CY2025" };
+
+  for (const order of [
+    [hdOriginal, hdComparative],
+    [hdComparative, hdOriginal],
+    [hdComparative, hdFy2025, hdOriginal],
+    [hdOriginal, hdFy2025, hdComparative],
+  ]) {
+    const { lines } = extractRecentFacts({
+      facts: {
+        "us-gaap": {
+          RevenueFromContractWithCustomerExcludingAssessedTax: { units: { USD: order } },
+        },
+      },
+    });
+    const rev = lines.find((l) => l.startsWith("Revenue:")) || "";
+    assert.ok(
+      rev.includes("FY2024 (ended 2025-02-02"),
+      `Home Depot period ending 2025-02-02 must be labeled FY2024 regardless of input order, got: ${rev}`
+    );
+    assert.equal(
+      rev.includes("FY2025 (ended 2025-02-02"),
+      false,
+      `Home Depot period ending 2025-02-02 must never be mislabeled FY2025, got: ${rev}`
+    );
+  }
+
+  // Home Depot comparative-only prior period (when original row absent) still resolves FY2024 via company offset / frame
+  const hdCompOnly = extractRecentFacts({
+    facts: {
+      "us-gaap": {
+        RevenueFromContractWithCustomerExcludingAssessedTax: { units: { USD: [hdFy2025, hdComparative] } },
+      },
+    },
+  });
+  const hdCompRev = hdCompOnly.lines.find((l) => l.startsWith("Revenue:")) || "";
+  assert.ok(hdCompRev.includes("FY2025 (ended 2026-02-01"), `got: ${hdCompRev}`);
+  assert.ok(hdCompRev.includes("FY2024 (ended 2025-02-02"), `got: ${hdCompRev}`);
+
+  // Walmart cross-calendar fiscal year: FY2026 ended 2026-01-31 (frame=CY2025) and FY2025 ended 2025-01-31
+  const wmtFacts = extractRecentFacts({
+    facts: {
+      "us-gaap": {
+        RevenueFromContractWithCustomerExcludingAssessedTax: {
+          units: {
+            USD: [
+              { form: "10-K", fy: 2026, start: "2024-02-01", end: "2025-01-31", filed: "2026-03-13", val: 674538000000, frame: "CY2024" },
+              { form: "10-K", fy: 2025, start: "2024-02-01", end: "2025-01-31", filed: "2025-03-14", val: 674538000000 },
+              { form: "10-K", fy: 2026, start: "2025-02-01", end: "2026-01-31", filed: "2026-03-13", val: 706406000000, frame: "CY2025" },
+            ],
+          },
+        },
+      },
+    },
+  });
+  const wmtRev = wmtFacts.lines.find((l) => l.startsWith("Revenue:")) || "";
+  assert.ok(wmtRev.includes("FY2026 (ended 2026-01-31"), `Walmart period ending 2026-01-31 must be FY2026, got: ${wmtRev}`);
+  assert.ok(wmtRev.includes("FY2025 (ended 2025-01-31"), `Walmart period ending 2025-01-31 must be FY2025, got: ${wmtRev}`);
 });
