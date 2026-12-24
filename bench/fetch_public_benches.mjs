@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "bench", "datasets");
 const HF_ROWS_BASE = "https://datasets-server.huggingface.co/rows";
-const USER_AGENT = "LightspeedAnswersBench/1.0 (+https://falconet.dev)";
+const USER_AGENT = "FalconetBench/1.0 (+https://falconet.dev)";
 
 function flagVal(name, fallback = "") {
   const idx = process.argv.indexOf(name);

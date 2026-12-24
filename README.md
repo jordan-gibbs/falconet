@@ -81,7 +81,7 @@ flowchart LR
    - Uses `minimal` reasoning on Pass 1 for low latency (`$0.07/1M` in, `$0.35/1M` out on OpenRouter), distilling vetted sources into a compact verified JSON answer with verbatim quotes, canonical links, and obsolete-premise warnings.
    - Triggers at most one targeted Hop-2 (`low` reasoning + full-page fetch + refined search) only when critical facts are missing.
 4. **Deterministic `<5ms` Grounding Gate:**
-   - Zero LLM cost: snaps every citation to a real fetched URL, verifies every `verbatim_quote` (100% verified across all benchmarks), checks answer numbers against the retrieved pool, blocks private/SSRF URLs, and fences all external evidence in `<untrusted-source>`.
+   - Zero LLM cost: snaps every citation to a real fetched URL, verifies every `verbatim_quote` against retrieved evidence (100% on SimpleQA Verified and Structured Primary-Data, 98.1% on multi-hop Google FRAMES), checks answer numbers against the retrieved pool, blocks private/SSRF URLs, and fences all external evidence in `<untrusted-source>`.
 5. **Production Hardening (Local Node + Cloudflare Workers):**
    - Auth & quotas (`src/core/auth.mjs`): Bearer API keys (`FALCONET_API_KEYS` / KV `FALCONET_KEYS`), BYOK header pass-through (`X-OpenRouter-Key`, `X-Parallel-Key`, `X-Keenable-Key`), demo mode (`FALCONET_ALLOW_DEMO=1`), sliding-window rate limits, and payload bounds.
    - Shared edge cache (`src/core/cache.mjs`): Isolate RAM + Cloudflare KV (`FALCONET_CACHE`) / Cache API write-through.
@@ -176,15 +176,15 @@ All 22 adapters below require **zero API keys** (plus optional `COURTLISTENER_AP
 | **Claude Opus 5.5 + Falconet MCP (`0.80` calls)** | 89.2% | 86.5% | **96.7%** | **100.0%** | 22.91s / 24.41s | **13,228 total agent (-41.1%)** | **$0.0803** (-25.1%) | - |
 | Recorded Baseline: Claude Opus 5.5 `web_10` | 89.2% | 86.5% | - | - | 30.00s avg | 22,449 total agent | $0.1072 | - |
 
-### 2. Clean Zero-Contamination Public Benchmarks (Cross-Vendor `openai/gpt-6.1-terra` Judge, `--no-l1`, Full URL Audit)
+### 2. Sampled Public Benchmarks (Cross-Vendor `openai/gpt-6.1-terra` Judge, `--no-l1`, Vetted URL Audit)
 
-All public benchmark runs block dataset/eval mirror domains (`huggingface.co`, `datasets-server.huggingface.co`, `artificialanalysis.ai`, `benchmarks.wiki`, `kaggle.com`, `qwak.ai`, `hasura.io`, etc.) at both search-API `exclude_domains` and post-fetch filtering, disable Trueground L1 (`--no-l1`), and log every retrieved `source_url` for audit (`0` leaked benchmark URLs across `1,868` audited URLs).
+All public benchmark runs block known dataset/eval mirror domains (`huggingface.co`, `datasets-server.huggingface.co`, `artificialanalysis.ai`, `benchmarks.wiki`, `kaggle.com`, `qwak.ai`, `hasura.io`, etc.) at both search-API `exclude_domains` and post-fetch filtering (`FALCONET_BLOCK_BENCHMARK_LEAKS=1`), disable Trueground L1 (`--no-l1`), and audit every post-filter vetted `source_url` returned by the pipeline (`0` detected benchmark URLs among `1,868` vetted URLs; `32` detected benchmark URLs blocked pre-synthesis). Note that URL-list auditing verifies no known benchmark host remained in the vetted set, and cannot rule out copied Q&A text hosted on unlisted third-party pages.
 
-| Benchmark | Sample | Mode / Pilot | Clean Score | Attempted / F-Score | p50 / Avg Wall | Avg Cost | Ret. Tokens | Audited URLs / Leaks |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| **SimpleQA Verified (Clean)** | `n=100` (10x10 topics) | `auto` (`Muse Ember 1.1`, `1.04` hops) | **98.0%** (`98/100`) | **98.00 F-score** | **3.20s / 3.49s** (p95 5.00s) | **$0.00181** | 561 | 632 / **0 leaks** |
-| **Google FRAMES (Clean)** | `n=100` (20x5 types) | `deep` (`Ember 1.1` + `Gemini 3.8 Flash` final) | **84.0%** (`84/100`) | **85.7% / 84.85 F1** | **18.59s / 20.17s** | **$0.02100** | 616 | 1,236 / **0 leaks** |
-| **Structured Primary-Data** | 16 live zero-key APIs | `auto` (`smart`) | **87.5%** (100% routing) | 87.5% | **4.35s / 4.49s** | **$0.00167** | 701 | 100% primary APIs |
+| Benchmark | Sample | Mode / Pilot | Score | Attempted / F-Score | p50 / Avg Wall | Avg Cost | Ret. Tokens | Quotes Verified | Vetted URLs / Detected Leaks |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **SimpleQA Verified** | `n=100` (10x10 topics) | `auto` (`smart`, `Muse Ember 1.1`, `1.04` hops) | **98.0%** (`98/100`) | **98.00 F-score** | **3.20s / 3.49s** (p95 5.00s) | **$0.00181** | 563 | 100.0% | 632 / **0 detected** |
+| **Google FRAMES** | `n=100` (20x5 types) | `deep` (`dual`, `Ember 1.1` + `Gemini 3.8 Flash` final) | **84.0%** (`84/100`) | **85.7% / 84.85 F1** | **18.59s / 20.17s** | **$0.02100** | 616 | 98.1% | 1,236 / **0 detected** |
+| **Structured Primary-Data** | 16 live zero-key APIs | `auto` (`smart`) | **87.5%** (100% routing) | 87.5% | **4.35s / 4.49s** | **$0.00167** | 701 | 100.0% | 100% primary APIs |
 
 ---
 
@@ -231,11 +231,20 @@ npx falconet uninstall --client all
 npm test
 
 # Reproducible benchmarks from a fresh checkout
-npm run bench:structured      # 16 live zero-key primary-data questions (included in bench/structured_eval.jsonl)
-npm run bench:fetch           # Downloads public SimpleQA Verified, Google FRAMES, and DeepSearchQA datasets
+npm run bench:structured      # 16 live zero-key primary-data questions (bench/structured_eval.jsonl)
+
+# Quick 20-question smoke runs (auto mode, default --limit 20)
+npm run bench:fetch           # Downloads 30-item public SimpleQA Verified, FRAMES, and 20-item DeepSearchQA samples
 npm run bench:simpleqa
 npm run bench:frames
 npm run bench:multihop
+
+# Exact 100-question commands matching the reported scorecards above
+node bench/fetch_public_benches.mjs --only simpleqa --count 100
+node bench/run_public_benches.mjs --bench simpleqa --dataset simpleqa-100.jsonl --limit 100 --mode auto --concurrency 5
+
+node bench/fetch_public_benches.mjs --only frames --count 100
+node bench/run_public_benches.mjs --bench frames --dataset frames-100.jsonl --limit 100 --mode deep --web-strategy dual --deep-final-model google/gemini-3.8-flash --concurrency 5
 
 # Optional: run a custom or private JSONL rubric suite (not included in this repo)
 # node bench/run_bench.mjs --suite naive-hard20 --arm falconet --dataset /path/to/your-rubric-suite.jsonl

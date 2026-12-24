@@ -392,10 +392,10 @@ async function runSingleBench(benchName) {
   const allItems = readJsonl(dsPath);
   const slice = limit > 0 ? allItems.slice(0, limit) : allItems;
   const envOverride = {};
-  if (webStrategy) envOverride.LS_WEB_STRATEGY = webStrategy;
-  if (deepModel) envOverride.LS_DEEP_MODEL = deepModel;
-  if (deepFinalModel) envOverride.LS_DEEP_FINAL_MODEL = deepFinalModel;
-  if (blockLeaks) envOverride.LS_BLOCK_BENCHMARK_LEAKS = "1";
+  if (webStrategy) envOverride.FALCONET_WEB_STRATEGY = webStrategy;
+  if (deepModel) envOverride.FALCONET_DEEP_MODEL = deepModel;
+  if (deepFinalModel) envOverride.FALCONET_DEEP_FINAL_MODEL = deepFinalModel;
+  if (blockLeaks) envOverride.FALCONET_BLOCK_BENCHMARK_LEAKS = "1";
   const hasEnvOverride = Object.keys(envOverride).length > 0;
 
   fs.mkdirSync(RESULTS_DIR, { recursive: true });
