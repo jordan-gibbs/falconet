@@ -1,5 +1,10 @@
 # Falconet
 
+[![CI](https://github.com/jordan-gibbs/falconet/actions/workflows/eval.yml/badge.svg)](https://github.com/jordan-gibbs/falconet/actions/workflows/eval.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](package.json)
+
 **25+ web & primary-data APIs -> System-1 noise pruning -> ~600-token quote-verified answer in ~3s.**
 
 Falconet (*Microhierax*, the smallest, fastest true falcon) is an open-source BYOK web search and primary-data MCP server built for AI coding agents. It compresses multi-source retrieval into a **~600-token quote-verified payload** (cutting measured end-to-end Claude Opus 5.5 agent token usage by **41.1%** vs built-in `web_10`, `13,228` vs `22,449` total tokens), runs standalone queries at **~$0.0018/query** (up to 45x cheaper than frontier web-tool loops), and deterministically verifies every verbatim quote and canonical URL. Pure Web-standard ESM with **zero npm runtime dependencies**, running identically on **Windows, macOS, Linux (Node >= 20)** and **Cloudflare Workers**. MIT licensed.
@@ -27,7 +32,7 @@ node src/cli.mjs setup --client claude,codex
 npx falconet setup --client claude,codex
 ```
 
-Then add **at least ONE LLM key** (for example `OPENROUTER_API_KEY` + optional `PARALLEL_API_KEY`) to `./.env` or your OS global config (`~/.config/falconet/.env` on macOS/Linux, `%APPDATA%\falconet\.env` on Windows) and verify:
+Then add **at least ONE LLM key** (for example `OPENROUTER_API_KEY` + optional `PARALLEL_API_KEY`) to your OS global config (`~/.config/falconet/.env` on macOS/Linux, `%APPDATA%\falconet\.env` on Windows) or `./.env` inside a cloned repo, and verify:
 
 ```bash
 falconet doctor

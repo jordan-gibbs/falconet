@@ -12,26 +12,72 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test-and-eval:
+  test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '20'
+          - os: ubuntu-latest
+            node: '22'
+          - os: macos-latest
+            node: '22'
+          - os: windows-latest
+            node: '22'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Run full zero-network test suite
+        run: npm test
+
+  ci-pass:
+    name: CI Pass
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify cross-OS test matrix passed
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "Cross-OS test matrix status: ${{ needs.test.result }}"
+            exit 1
+          fi
+
+  weekly-eval:
+    name: Weekly Live Eval
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [test]
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
-      - name: Run full zero-network test suite
-        run: npm test
-
       - name: Check live eval secret availability
         id: eval_env
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
@@ -53,7 +99,7 @@ jobs:
 
       - name: Upload benchmark results artifact
         if: always() && steps.eval_env.outputs.has_openrouter == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: falconet-structured-eval-${{ github.run_number }}
           path: bench/results/
