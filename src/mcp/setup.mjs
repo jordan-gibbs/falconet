@@ -703,7 +703,7 @@ export function buildAgentRoutingRule({ serverName = SERVER_SLUG } = {}) {
     RULE_START_MARKER,
     `## Web & Primary-Data Search Routing (${slug})`,
     "",
-    `- **Primary Search Tool (\`fast_verified_answer\` via \`${slug}\` MCP):** Use \`fast_verified_answer\` FIRST for all live web facts, 2025-2026+ docs/pricing/versions/releases, CVEs, SEC EDGAR filings, federal regulations, FDA/clinical trials, scholarly papers, and macro statistics (saves ~96% frontier tokens vs raw web search).`,
+    `- **Primary Search Tool (\`fast_verified_answer\` via \`${slug}\` MCP):** Use \`fast_verified_answer\` FIRST for all live web facts, 2025-2026+ docs/pricing/versions/releases, CVEs, SEC EDGAR filings, federal regulations, FDA/clinical trials, scholarly papers, and macro statistics (returns a ~600-token verified payload; cut integrated agent tokens by 41.1% vs raw web loops in benchmarks).`,
     "- **Built-in WebSearch / WebFetch as Backup Only:** Keep built-in web tools enabled as fallback ONLY when `fast_verified_answer` returns `status=partial` or `not_found`, errors/times out, or you explicitly need raw HTML or interactive page DOM.",
     "- **No-Tool Evergreen Fast Path:** Answer timeless textbook CS, algorithm, syntax, and math questions directly without calling any search tool.",
     "- **Query Framing Rule:** Pass a cohesive technical, architecture, or comparison question as ONE `question` string with full problem context (so obsolete premises and paradigm shifts get caught); use batched `questions: [...]` (2-5 items) strictly for genuinely independent lookups.",

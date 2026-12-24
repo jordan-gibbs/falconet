@@ -2,7 +2,7 @@
 
 **25+ web & primary-data APIs -> System-1 noise pruning -> ~600-token quote-verified answer in ~3s.**
 
-Falconet (*Microhierax*, the smallest, fastest true falcon) is an open-source BYOK web search and primary-data MCP server built for AI coding agents. Cut frontier agent search token bloat by **~96%**, spend **~$0.0018/query** (up to 45x cheaper than frontier web-tool loops), and get 100% verbatim-quote-verified answers with canonical URLs. Pure Web-standard ESM with **zero npm runtime dependencies**, running identically on **Windows, macOS, Linux (Node >= 20)** and **Cloudflare Workers**. MIT licensed.
+Falconet (*Microhierax*, the smallest, fastest true falcon) is an open-source BYOK web search and primary-data MCP server built for AI coding agents. It compresses multi-source retrieval into a **~600-token quote-verified payload** (cutting measured end-to-end Claude Opus 5.5 agent token usage by **41.1%** vs built-in `web_10`, `13,228` vs `22,449` total tokens), runs standalone queries at **~$0.0018/query** (up to 45x cheaper than frontier web-tool loops), and deterministically verifies every verbatim quote and canonical URL. Pure Web-standard ESM with **zero npm runtime dependencies**, running identically on **Windows, macOS, Linux (Node >= 20)** and **Cloudflare Workers**. MIT licensed.
 
 - **One MCP tool by default (`fast_verified_answer`):** Supports single full-context `question` or concurrent `questions[]` (2-5 independent lookups).
 - **Universal BYOK:** Works with **6 LLM backends** (OpenRouter, OpenAI Chat + Responses API, Anthropic, Gemini, Ollama, custom OpenAI-compatible), **9 web search APIs**, and **20 zero-key structured primary APIs**.
@@ -61,7 +61,7 @@ flowchart LR
   A --> G2
   G2 --> P["Fast Pilot Synthesis (6 LLM Backends)"]
   P --> V["<5ms Quote & Number Grounding Gate"]
-  V --> O["~600-Token Verified Answer (-96% tokens)"]
+  V --> O["~600-Token Verified Payload (-41% total agent tok)"]
 ```
 
 1. **Overlapping Wide Fan-Out (`t = 0ms`):**
@@ -138,15 +138,17 @@ All 20 adapters below require **zero API keys** (plus optional `COURTLISTENER_AP
 
 ## Benchmark Scorecards
 
-### 1. Frontier Landscape Shift (`naive-hard20`, `typesafe/jev-1.14` grader)
+### 1. Frontier Landscape Shift (`naive-hard20`, internal eval set, `typesafe/jev-1.14` grader)
 
-| Arm | All-20 | Shifted-16 | Blind-5 | Evergreen-4 | Avg / p50 Wall | Tokens | Avg Cost | Quotes |
+*Token accounting note: Standalone Falconet rows report **returned tool payload tokens** (`~804-815` tokens returned to the caller), whereas the bottom two rows report **full integrated Claude Opus 5.5 session tokens** (`13,228` vs `22,449` total tokens = **41.1% end-to-end reduction**).*
+
+| Arm | All-20 | Shifted-16 | Blind-5 | Evergreen-4 | Avg / p50 Wall | Tokens (Boundary Labeled) | Avg Cost | Quotes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Falconet (`smart` + L1)** | **92.5%** | **90.6%** | **93.3%** | **100.0%** | **6.02s / 5.23s** | **815 ret.** (-96.4%) | **$0.00235** (45.6x cheaper) | **100%** |
-| Falconet (`dual` auth Keenable + L1) | 92.5% | 90.6% | 93.3% | 100.0% | 6.15s / 5.14s | 804 ret. (-96.4%) | $0.00595 | 100% |
-| Falconet (`--no-l1`, pure web/API) | 83.8% | 82.3% | 90.0% | 90.0% | 6.25s / 4.95s | 807 ret. (-96.4%) | $0.00648 | 100% |
-| Claude Opus 5.5 + Falconet MCP (`0.80` calls) | 89.2% | 86.5% | **96.7%** | **100.0%** | 22.91s / 24.41s | 13,228 total (-41.1%) | $0.0803 | - |
-| Recorded Baseline: Claude Opus 5.5 `web_10` | 89.2% | 86.5% | - | - | 30.00s avg | 22,449 total | $0.1072 | - |
+| **Falconet (`smart` + L1, standalone)** | **92.5%** | **90.6%** | **93.3%** | **100.0%** | **6.02s / 5.23s** | **815 returned payload** | **$0.00235** (standalone) | **100%** |
+| Falconet (`dual` auth Keenable + L1, standalone) | 92.5% | 90.6% | 93.3% | 100.0% | 6.15s / 5.14s | 804 returned payload | $0.00595 (standalone) | 100% |
+| Falconet (`--no-l1`, pure web/API, standalone) | 83.8% | 82.3% | 90.0% | 90.0% | 6.25s / 4.95s | 807 returned payload | $0.00648 (standalone) | 100% |
+| **Claude Opus 5.5 + Falconet MCP (`0.80` calls)** | 89.2% | 86.5% | **96.7%** | **100.0%** | 22.91s / 24.41s | **13,228 total agent (-41.1%)** | **$0.0803** (-25.1%) | - |
+| Recorded Baseline: Claude Opus 5.5 `web_10` | 89.2% | 86.5% | - | - | 30.00s avg | 22,449 total agent | $0.1072 | - |
 
 ### 2. Clean Zero-Contamination Public Benchmarks (Cross-Vendor `openai/gpt-6.1-terra` Judge, `--no-l1`, Full URL Audit)
 
@@ -202,13 +204,15 @@ npx falconet uninstall --client all
 # Zero-network test suite (unit, production, provider, and cross-OS plumbing tests)
 npm test
 
-# Re-fetch public benchmark datasets & run suites
-npm run bench:fetch
+# Reproducible benchmarks from a fresh checkout
+npm run bench:structured      # 16 live zero-key primary-data questions (included in bench/structured_eval.jsonl)
+npm run bench:fetch           # Downloads public SimpleQA Verified, Google FRAMES, and DeepSearchQA datasets
 npm run bench:simpleqa
 npm run bench:frames
 npm run bench:multihop
-npm run bench:hard20
-npm run bench:structured
+
+# Optional: run a custom or private JSONL rubric suite (not included in this repo)
+# node bench/run_bench.mjs --suite naive-hard20 --arm falconet --dataset /path/to/your-rubric-suite.jsonl
 ```
 
 ---

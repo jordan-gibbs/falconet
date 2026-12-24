@@ -1,7 +1,7 @@
 {
   "name": "falconet",
   "version": "0.1.0",
-  "description": "Ultra-fast, lightweight BYOK web search and primary-data verified answer MCP: 9 web search APIs, 20 zero-key structured adapters, 6 LLM backends, System-1 noise pruning, and ~96% frontier token savings.",
+  "description": "Ultra-fast, lightweight BYOK web search and primary-data verified answer MCP: 9 web search APIs, 20 zero-key structured adapters, 6 LLM backends, System-1 noise pruning, ~600-token verified payloads (-41% total agent tokens).",
   "type": "module",
   "keywords": [
     "falconet",
