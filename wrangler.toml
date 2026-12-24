@@ -1,15 +1,19 @@
 name = "falconet"
 main = "src/mcp/http.mjs"
-compatibility_date = "2026-12-01"
+compatibility_date = "2026-06-30"
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 [vars]
 CONTACT_EMAIL = "hello@falconet.dev"
-FALCONET_ALLOW_DEMO = "1"
+FALCONET_ALLOW_DEMO = "0"
 FALCONET_WEB_STRATEGY = "smart"
-FALCONET_PILOT_MODEL = "meta/muse-ember-1.1"
+# Optional pilot model override (leave unset so custom LLM providers auto-select their default model):
+# FALCONET_PILOT_MODEL = "meta/muse-ember-1.1"
 FALCONET_DECISION_MODEL = "subquadratic/subq-snap-1.3"
 FALCONET_DECISION_FAST_MODEL = "liquid/d1.3"
+# Optional CORS allowlist for browser clients (comma-separated origins or "*"; omitted by default):
+# FALCONET_CORS_ORIGIN = "https://app.example.com"
 # Optional static/Pages L1 cartridge mirror override (used when R2/KV are not bound):
 # FALCONET_L1_BASE_URL = "https://l1.falconet.dev"
 # Optional rate-limit overrides (requests per minute):
@@ -21,7 +25,7 @@ FALCONET_DECISION_FAST_MODEL = "liquid/d1.3"
 # binding = "FALCONET_L1_BUCKET"
 # bucket_name = "falconet-l1"
 
-# Ready-to-uncomment Cloudflare KV namespaces for shared edge cache & API key lookup:
+# Ready-to-uncomment Cloudflare KV namespaces for shared edge cache, API key lookup, and optional L1 cartridges:
 # [[kv_namespaces]]
 # binding = "FALCONET_CACHE"
 # id = "REPLACE_WITH_FALCONET_CACHE_KV_ID"
@@ -29,6 +33,10 @@ FALCONET_DECISION_FAST_MODEL = "liquid/d1.3"
 # [[kv_namespaces]]
 # binding = "FALCONET_KEYS"
 # id = "REPLACE_WITH_FALCONET_KEYS_KV_ID"
+#
+# [[kv_namespaces]]
+# binding = "FALCONET_L1_KV"
+# id = "REPLACE_WITH_FALCONET_L1_KV_ID"
 
 # Ready-to-uncomment Cloudflare Workers Analytics Engine dataset for usage & token savings telemetry:
 # [[analytics_engine_datasets]]

@@ -5,7 +5,7 @@
  * as the ultra-fast, ultra-cheap pilot for evidence synthesis and adaptive hop-2 decisions.
  * Pure Web-standard ESM (zero Node dependencies).
  */
-import { parseJsonObject } from "./utils.mjs";
+import { parseJsonObject, redactSecrets } from "./utils.mjs";
 import { callUniversalLlmJson, resolveLlmBackend } from "./llm.mjs";
 
 export const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -44,6 +44,29 @@ export function estimateChatCostUsd(model, usage = null) {
   return (uncachedIn * rates.in + cachedToks * (rates.cachedIn ?? rates.in) + outToks * rates.out) / 1_000_000;
 }
 
+function extractChoiceContent(rawContent) {
+  if (typeof rawContent === "string") return rawContent;
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (
+          part &&
+          typeof part === "object" &&
+          part.type !== "thinking" &&
+          part.type !== "reasoning" &&
+          typeof part.text === "string"
+        ) {
+          return part.text;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
 export async function callEmberJson({
   messages,
   apiKey = "",
@@ -61,20 +84,31 @@ export async function callEmberJson({
 }) {
   const explicitProvider = String(provider || "").trim().toLowerCase();
   const explicitWire = String(wire || "").trim().toLowerCase();
+  const keysProvider = String(keys?.llmProvider || "").trim().toLowerCase();
   const resolved = keys ? resolveLlmBackend(keys) : null;
+  const hasCustomOrBase = Boolean(
+    keys?.falconetLlmBaseUrl ||
+      (keys?.llmBaseUrl && (!keys?.openaiBaseUrl || keys.llmBaseUrl !== keys.openaiBaseUrl))
+  );
 
   // Delegate to universal LLM client whenever a non-OpenRouter provider, custom baseUrl, or non-chat wire is active
   const useUniversal =
     (explicitProvider && explicitProvider !== "openrouter") ||
+    (keysProvider && keysProvider !== "auto" && keysProvider !== "openrouter") ||
     Boolean(baseUrl) ||
+    hasCustomOrBase ||
     (explicitWire && explicitWire !== "chat") ||
-    Boolean(resolved && resolved.provider !== "openrouter");
+    Boolean(resolved && (resolved.provider !== "openrouter" || resolved.baseUrl !== "https://openrouter.ai/api/v1"));
 
   if (useUniversal) {
+    const delegatedApiKey =
+      apiKey && keys && apiKey === keys.openrouterKey
+        ? ""
+        : apiKey;
     return callUniversalLlmJson({
       messages,
       keys,
-      apiKey,
+      apiKey: delegatedApiKey,
       provider: explicitProvider,
       baseUrl,
       wire: explicitWire,
@@ -92,7 +126,7 @@ export async function callEmberJson({
   if (!effectiveKey) {
     return {
       ok: false,
-      error: "OPENROUTER_API_KEY is not set (or configure OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OLLAMA_HOST, or LS_LLM_BASE_URL)",
+      error: "OPENROUTER_API_KEY is not set (or configure OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OLLAMA_HOST, or FALCONET_LLM_BASE_URL)",
       elapsed_ms: 0,
       cost_usd: 0,
     };
@@ -141,23 +175,23 @@ export async function callEmberJson({
       if (!resp.ok && resp.status === 400) {
         const txt = await resp.text().catch(() => "");
         if (/reasoning|effort/i.test(txt)) {
-          resp = await sendReq(Boolean(jsonMode), "low");
+          resp = await sendReq(Boolean(jsonMode), "none");
         } else if (jsonMode && /response_format|json_object/i.test(txt)) {
           resp = await sendReq(false, eff);
         } else {
-          errors.push(`${model}: HTTP 400 ${txt.slice(0, 140)}`);
+          errors.push(`${model}: HTTP 400 ${redactSecrets(txt, [effectiveKey]).slice(0, 140)}`);
           continue;
         }
       }
       if (!resp.ok) {
         const txt = await resp.text().catch(() => "");
-        errors.push(`${model}: HTTP ${resp.status} ${txt.slice(0, 140)}`);
+        errors.push(`${model}: HTTP ${resp.status} ${redactSecrets(txt, [effectiveKey]).slice(0, 140)}`);
         continue;
       }
 
       const data = await resp.json();
       const choice = data?.choices?.[0] || {};
-      const content = String(choice?.message?.content || "");
+      const content = extractChoiceContent(choice?.message?.content);
       const parsed = parseJsonObject(content);
       const usage = data?.usage || {};
       const costUsd = estimateChatCostUsd(data?.model || model, usage);
@@ -182,11 +216,18 @@ export async function callEmberJson({
         cost_usd: Number(costUsd.toFixed(6)),
       };
     } catch (err) {
-      errors.push(`${model}: ${err?.name === "AbortError" ? "timeout" : String(err?.message || err)}`);
+      const msg = err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [effectiveKey]).slice(0, 180);
+      errors.push(`${model}: ${msg}`);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  return { ok: false, provider: "openrouter", error: errors.join("; "), elapsed_ms: 0, cost_usd: 0 };
+  return {
+    ok: false,
+    provider: "openrouter",
+    error: redactSecrets(errors.join("; "), [effectiveKey]),
+    elapsed_ms: 0,
+    cost_usd: 0,
+  };
 }

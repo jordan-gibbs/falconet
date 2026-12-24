@@ -24,21 +24,22 @@ Falconet fetches untrusted web pages and third-party API payloads on behalf of A
 
 ### 2. SSRF Protection
 
-- `sanitizePublicUrl()` and `isPrivateHost()` in `src/core/utils.mjs` reject non-HTTP(S) schemes (`file:`, `javascript:`, `data:`, `ftp:`) and block private or internal destinations before fetching or emitting citations:
-  - Loopback hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`)
-  - Local network suffixes (`*.local`, `*.internal`)
-  - RFC1918 private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
-  - Link-local and cloud metadata addresses (`169.254.0.0/16`, including `169.254.169.254`)
-  - IPv6 ULA and link-local prefixes (`fc00::/7`, `fd00::/8`, `fe80::/10`)
-- Self-hosted local services (`OLLAMA_HOST`, `SEARXNG_URL`, `FALCONET_LLM_BASE_URL`) are strictly operator-configured via environment variables and are never controlled by untrusted query or tool input.
+- `sanitizePublicUrl()` and `isPrivateHost()` in `src/core/utils.mjs` reject non-HTTP(S) schemes (`file:`, `javascript:`, `data:`, `ftp:`), embedded credentials (`user:pass@host`), and private/internal destinations before fetching or emitting citations:
+  - Loopback, unspecified, and single-label hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0/8`, `::`, `::1`, single-label names, trailing-dot FQDNs)
+  - Local network and metadata hosts (`*.local`, `*.internal`, `*.home.arpa`, `metadata.goog`, `169.254.0.0/16`)
+  - RFC1918 and CGNAT/reserved IPv4 ranges (`10.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.168.0.0/16`, multicast/reserved)
+  - IPv6 ULA, link-local, multicast, NAT64, 6to4, and IPv4-mapped IPv6 (`fc00::/7`, `fe80::/10`, `ff00::/8`, `::ffff:0:0/96`)
+- `safeRedirectFetch()` validates every HTTP redirect hop manually and strips auth headers on cross-origin redirects.
+- Self-hosted local services (`OLLAMA_HOST`, `SEARXNG_URL`, `FALCONET_LLM_BASE_URL`, `FALCONET_ALLOW_PRIVATE_SOURCES=1`) are strictly operator-configured via trusted environment variables; untrusted workspace `./.env` and `./falconet.sources.json` are not auto-loaded unless explicitly opted in.
 
 ### 3. Credential Hygiene and Zero Secret Logging
 
 - API keys and tokens from `.env` or environment variables are never printed by `doctor`, `providers`, telemetry endpoints, or structured logs.
 - CLI status views report only `active`, `configured`, or `not set` and strip any credentials or query parameters before displaying endpoint URLs.
-- Error snippets from upstream providers (including Google Gemini URLs that pass `?key=...`) scrub API keys before returning error strings.
+- Official vendor credentials (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) are strictly bound to their canonical HTTPS origins and are never forwarded to arbitrary custom base URLs or custom decision endpoints.
+- Google Gemini authentication is sent via the `x-goog-api-key` header (never URL query strings), and error snippets redact secrets before truncation.
 - OpenRouter chat and decision requests send `provider: { data_collection: "deny" }` by default.
-- HTTP authentication in `src/core/auth.mjs` uses constant-time comparison (`timingSafeStringEqual`) and SHA-256 key prefix hashing (`key_<hex>`) for rate-limit buckets and metrics.
+- HTTP authentication in `src/core/auth.mjs` uses constant-time comparison, SHA-256 KV token hashing (`key:sha256:<hex>`), fail-closed Worker defaults (`FALCONET_ALLOW_DEMO="0"`), strict local `Host`/`Origin` checks on `falconet serve`, and isolated BYOK env partitioning.
 
 ### 4. Supply-Chain Minimization
 

@@ -106,11 +106,21 @@ export function extractSalientNumbers(text) {
   return [...out];
 }
 
+function escapeRe(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeLocalUrlKey(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  if (!/^local:\/\//i.test(raw)) return "";
+  return raw.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
 export function verifyAnswerPacket(packet, sources, question = "") {
   const srcList = Array.isArray(sources) ? sources : [];
   const byId = new Map();
   const byUrlKey = new Map();
-  const allEntries = [];
+  const allRecords = [];
 
   srcList.forEach((src, idx) => {
     const sid = src.sid || `S${idx + 1}`;
@@ -120,7 +130,15 @@ export function verifyAnswerPacket(packet, sources, question = "") {
     byId.set(sid.toUpperCase(), record);
     const key = canonicalUrlKey(src.url);
     if (key) byUrlKey.set(key, record);
-    allEntries.push(entry);
+    const localKey = normalizeLocalUrlKey(src.url);
+    if (localKey) {
+      byUrlKey.set(localKey, record);
+      const localNoHash = localKey.split("#")[0].replace(/\/+$/, "");
+      if (localNoHash && !byUrlKey.has(localNoHash)) {
+        byUrlKey.set(localNoHash, record);
+      }
+    }
+    allRecords.push(record);
   });
 
   const verifiedFacts = [];
@@ -134,12 +152,22 @@ export function verifyAnswerPacket(packet, sources, question = "") {
     const factText = clipText(rawFact.fact || rawFact.claim || "", 360);
     if (!factText) continue;
 
-    // Resolve canonical source by sid (`S1`), URL, or fallback quote match
+    // Resolve canonical source by sid (`S1`), URL (public or local://), or fallback quote match
     const rawSid = String(rawFact.source_id || rawFact.sid || "").replace(/^\[|\]$/g, "").trim().toUpperCase();
     let matchedSrc = byId.get(rawSid) || null;
     if (!matchedSrc && rawFact.url) {
       const k = canonicalUrlKey(rawFact.url);
-      if (k && byUrlKey.has(k)) matchedSrc = byUrlKey.get(k);
+      if (k && byUrlKey.has(k)) {
+        matchedSrc = byUrlKey.get(k);
+      } else {
+        const lk = normalizeLocalUrlKey(rawFact.url);
+        if (lk && byUrlKey.has(lk)) {
+          matchedSrc = byUrlKey.get(lk);
+        } else if (lk) {
+          const lkNoHash = lk.split("#")[0].replace(/\/+$/, "");
+          if (lkNoHash && byUrlKey.has(lkNoHash)) matchedSrc = byUrlKey.get(lkNoHash);
+        }
+      }
     }
 
     const rawQuote = clipText(rawFact.verbatim_quote || rawFact.quote || "", 260);
@@ -149,14 +177,11 @@ export function verifyAnswerPacket(packet, sources, question = "") {
       if (matchedSrc && isQuoteGroundedInEntries(rawQuote, [matchedSrc.entry])) {
         quoteOk = true;
       } else {
-        // Check if quote matches another fetched source verbatim
-        const hitSrc = srcList.find((_, i) => isQuoteGroundedInEntries(rawQuote, [allEntries[i]]));
-        if (hitSrc) {
+        // Check if quote matches another fetched source verbatim; always reassign matchedSrc to prevent citation laundering
+        const hitRec = allRecords.find((rec) => isQuoteGroundedInEntries(rawQuote, [rec.entry]));
+        if (hitRec) {
           quoteOk = true;
-          if (!matchedSrc) {
-            const idx = srcList.indexOf(hitSrc);
-            matchedSrc = byId.get(hitSrc.sid || `S${idx + 1}`) || null;
-          }
+          matchedSrc = hitRec;
         }
       }
       if (quoteOk) quotesVerified++;
@@ -183,12 +208,19 @@ export function verifyAnswerPacket(packet, sources, question = "") {
   const corpusStr = `${question} ${srcList.map((s) => `${s.title || ""} ${s.text || ""}`).join(" ")}`.replace(/,/g, "");
   const ungroundedNumbers = [];
   for (const num of answerNums) {
-    // Allow rounded display forms (e.g. 38.4 from 38.42) and exact substring presence
+    // Enforce numeric boundaries so "80" cannot match inside "1980" or "3.80"
+    const exactRe = new RegExp(`(?<![\\d.])${escapeRe(num)}(?![\\d.])`);
+    if (exactRe.test(corpusStr)) continue;
+    // Allow rounded decimal display forms (e.g. 38.4 from 38.42) with strict leading/trailing boundaries
     const numFloat = Number(num);
-    if (corpusStr.includes(num)) continue;
     if (Number.isFinite(numFloat) && num.includes(".")) {
+      const roundedRe = new RegExp(`(?<![\\d.])${escapeRe(num)}\\d+(?![\\d.])`);
+      if (roundedRe.test(corpusStr)) continue;
       const prefix = num.slice(0, -1);
-      if (prefix.length >= 3 && corpusStr.includes(prefix)) continue;
+      if (prefix.length >= 3) {
+        const prefixRe = new RegExp(`(?<![\\d.])${escapeRe(prefix)}\\d*(?![\\d.])`);
+        if (prefixRe.test(corpusStr)) continue;
+      }
     }
     ungroundedNumbers.push(num);
   }

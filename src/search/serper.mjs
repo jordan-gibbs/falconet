@@ -6,7 +6,7 @@
  *   while still enforcing `sanitizePublicUrl` on every returned web result).
  * - Pure Web-standard ESM (zero Node deps; Node >= 20 and Cloudflare Workers compatible).
  */
-import { clipMultiline, isJunkUrl, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
+import { clipMultiline, isJunkUrl, redactSecrets, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
 
 export const SERPER_SEARCH_URL = "https://google.serper.dev/search";
 export const SERPER_UNIT_USD = 0.001;
@@ -59,7 +59,9 @@ function sanitizeSearxngBaseUrl(rawUrl) {
   try {
     const u = new URL(s);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-    return u.toString().replace(/\/+$/, "");
+    u.search = "";
+    u.hash = "";
+    return u.toString().replace(/\/+$/, "").replace(/\/search$/i, "");
   } catch {
     return null;
   }
@@ -110,7 +112,7 @@ export async function serperSearch({
         results: [],
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 160)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 160)}`, [cleanKey]),
       };
     }
     const data = await resp.json();
@@ -184,7 +186,7 @@ export async function serperSearch({
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [cleanKey]),
     };
   } finally {
     clearTimeout(timer);
@@ -238,7 +240,7 @@ export async function searxngSearch({
         results: [],
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 160)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 160)}`, []),
       };
     }
     const data = await resp.json();
@@ -276,7 +278,7 @@ export async function searxngSearch({
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, []),
     };
   } finally {
     clearTimeout(timer);

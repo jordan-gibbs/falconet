@@ -428,7 +428,6 @@ export async function wideFanOut({
     isLikelyEvergreenTextbook(question);
 
   const parallelAvailable = Boolean(includeWeb && allowParallel && keys.parallelKey && defaultBreakers.canCall("parallel"));
-  const hasAuthKeenable = Boolean(keys.keenableKey);
 
   let parallelPromise = null;
   let keenablePromise = null;
@@ -571,17 +570,6 @@ export async function wideFanOut({
     extraProvidersPromise,
     customSourcesPromise,
   ]);
-
-  // Automatic smart fallback: if Keenable was skipped in "smart" mode and Parallel failed or returned <4 hits, fire Keenable now
-  if (
-    includeWeb &&
-    allowKeenable &&
-    effectiveStrategy === "smart" &&
-    keenRes.skipped === "smart_deferred_sufficient" &&
-    (!parRes.ok || (parRes.results || []).length < 4)
-  ) {
-    keenRes = await launchKeenable({ forceKeyless: !hasAuthKeenable });
-  }
 
   // Resilient failover: if Keenable failed completely and Parallel was skipped/failed, retry Parallel `fast`
   if (

@@ -5,8 +5,26 @@
  * Streamable HTTP / Cloudflare Workers (`src/mcp/http.mjs`).
  */
 import { ask, askBatch, fetchPage, listAdapters, search } from "../engine/pipeline.mjs";
+import { validateAskPayload } from "../core/auth.mjs";
 import { getEnv } from "../core/env.mjs";
 import { clipMultiline, fenceUntrusted } from "../core/utils.mjs";
+
+const MAX_SEARCH_QUERY_CHARS = 2500;
+const MIN_SEARCH_RESULTS = 1;
+const MAX_SEARCH_RESULTS = 12;
+const MIN_FETCH_CHARS = 500;
+const MAX_FETCH_CHARS = 16000;
+
+function isRawToolsExposed(env) {
+  return ["1", "true", "yes"].includes(getEnv("FALCONET_EXPOSE_RAW_TOOLS", env, "").toLowerCase());
+}
+
+function clampInt(raw, fallback, min, max) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(parsed)));
+}
 
 export const MCP_SERVER_INFO = {
   name: "falconet",
@@ -59,7 +77,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "fast_wide_search",
     description:
-      "FALLBACK ONLY: Do NOT call this unless fast_verified_answer returned status=partial or not_found and you specifically need raw passages. Returns ranked excerpts from Keenable + Parallel + 20 structured APIs.",
+      "FALLBACK ONLY: Do NOT call this unless fast_verified_answer returned status=partial or not_found and you specifically need raw passages. Returns ranked excerpts from Keenable + Parallel + 22 structured APIs.",
     inputSchema: {
       type: "object",
       required: ["query"],
@@ -129,7 +147,7 @@ export async function handleMcpRequest(msg, { env = null, ctx = null, cache = un
   }
 
   if (method === "tools/list") {
-    const exposeRaw = ["1", "true", "yes"].includes(getEnv("FALCONET_EXPOSE_RAW_TOOLS", env, "").toLowerCase());
+    const exposeRaw = isRawToolsExposed(env);
     return {
       jsonrpc: "2.0",
       id,
@@ -140,10 +158,19 @@ export async function handleMcpRequest(msg, { env = null, ctx = null, cache = un
   if (method === "tools/call") {
     const rawName = String(params?.name || "").trim();
     const toolName = TOOL_ALIASES[rawName] || rawName;
-    const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+    const rawArgs = params?.arguments;
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
 
     try {
       if (toolName === "fast_verified_answer") {
+        const valid = validateAskPayload(rawArgs === undefined ? {} : rawArgs);
+        if (!valid.ok) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: `Error: ${valid.error}` }], isError: true },
+          };
+        }
         const hasBatch = Array.isArray(args.questions) && args.questions.filter(Boolean).length > 1;
         const cacheOpt = cache !== undefined ? { cache } : {};
         const res = hasBatch
@@ -176,6 +203,13 @@ export async function handleMcpRequest(msg, { env = null, ctx = null, cache = un
             result: { content: [{ type: "text", text: `Error: ${res.error || "ask_failed"}` }], isError: true },
           };
         }
+        const totalCost = Number(res.telemetry?.total_cost_usd ?? 0);
+        const totalMs = Number(res.telemetry?.total_ms ?? 0);
+        const count = Number(res.telemetry?.count ?? (res.batch && Array.isArray(res.items) ? res.items.length : 1));
+        const cacheHit = Boolean(
+          res.telemetry?.cache_hit ||
+            (res.batch && Array.isArray(res.items) && res.items.length > 0 && res.items.every((it) => it?.telemetry?.cache_hit))
+        );
         return {
           jsonrpc: "2.0",
           id,
@@ -183,18 +217,55 @@ export async function handleMcpRequest(msg, { env = null, ctx = null, cache = un
             content: [{ type: "text", text: res.formatted }],
             _meta: {
               tokens_saved_est: Number(res.telemetry?.frontier_tokens_saved_est ?? 0),
-              cogs_usd: Number(res.telemetry?.total_cost_usd ?? 0),
-              wall_ms: Number(res.telemetry?.total_ms ?? 0),
-              cache_hit: Boolean(res.telemetry?.cache_hit),
+              cogs_usd: totalCost,
+              total_cost_usd: totalCost,
+              wall_ms: totalMs,
+              total_ms: totalMs,
+              returned_tokens_est: Number(res.telemetry?.returned_tokens_est ?? 0),
+              adapters_used: Array.isArray(res.telemetry?.adapters_used) ? res.telemetry.adapters_used : [],
+              count,
+              cache_hit: cacheHit,
+              mode: String(res.mode || args.mode || "auto"),
+              _metrics_recorded: Boolean(res.telemetry?._metrics_recorded),
             },
           },
         };
       }
 
       if (toolName === "fast_wide_search") {
+        if (!isRawToolsExposed(env)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32601,
+              message: "Tool disabled (set FALCONET_EXPOSE_RAW_TOOLS=1 to enable raw fallback tools)",
+            },
+          };
+        }
+        const rawQuery = args.query !== undefined ? args.query : args.question;
+        const query = typeof rawQuery === "string" ? rawQuery.trim() : "";
+        if (!query) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "Error: query is required" }], isError: true },
+          };
+        }
+        if (query.length > MAX_SEARCH_QUERY_CHARS) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: `Error: query exceeds maximum length of ${MAX_SEARCH_QUERY_CHARS} characters` }],
+              isError: true,
+            },
+          };
+        }
+        const maxResults = clampInt(args.max_results, 8, MIN_SEARCH_RESULTS, MAX_SEARCH_RESULTS);
         const res = await search({
-          query: String(args.query || args.question || ""),
-          maxResults: Number(args.max_results || 8),
+          query,
+          maxResults,
           adapters: Array.isArray(args.adapters) ? args.adapters : [],
           env,
           fetchImpl,
@@ -206,24 +277,41 @@ export async function handleMcpRequest(msg, { env = null, ctx = null, cache = un
             result: { content: [{ type: "text", text: `Error: ${res.error || "search_failed"}` }], isError: true },
           };
         }
+        const totalCost = Number(res.telemetry?.total_cost_usd ?? 0);
+        const totalMs = Number(res.telemetry?.total_ms ?? 0);
         return {
           jsonrpc: "2.0",
           id,
           result: {
             content: [{ type: "text", text: res.formatted }],
             _meta: {
-              cogs_usd: Number(res.telemetry?.total_cost_usd ?? 0),
-              wall_ms: Number(res.telemetry?.total_ms ?? 0),
+              cogs_usd: totalCost,
+              total_cost_usd: totalCost,
+              wall_ms: totalMs,
+              total_ms: totalMs,
               hits: Array.isArray(res.results) ? res.results.length : 0,
+              adapters_used: Array.isArray(res.telemetry?.adapters_used) ? res.telemetry.adapters_used : [],
+              mode: "search",
             },
           },
         };
       }
 
       if (toolName === "fast_fetch_page") {
+        if (!isRawToolsExposed(env)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32601,
+              message: "Tool disabled (set FALCONET_EXPOSE_RAW_TOOLS=1 to enable raw fallback tools)",
+            },
+          };
+        }
+        const maxChars = clampInt(args.max_chars, 6000, MIN_FETCH_CHARS, MAX_FETCH_CHARS);
         const res = await fetchPage({
           url: String(args.url || ""),
-          maxChars: Number(args.max_chars || 6000),
+          maxChars,
           env,
           fetchImpl,
         });
@@ -234,15 +322,20 @@ export async function handleMcpRequest(msg, { env = null, ctx = null, cache = un
             result: { content: [{ type: "text", text: `Fetch failed: ${res.error || "empty_content"}` }], isError: true },
           };
         }
-        const text = `[falconet-fetch | url=${res.url} | ms=${res.elapsed_ms}]\n${fenceUntrusted(`Title: ${res.title}\n${clipMultiline(res.text, Number(args.max_chars || 6000))}`)}`;
+        const text = `[falconet-fetch | url=${res.url} | ms=${res.elapsed_ms}]\n${fenceUntrusted(`Title: ${res.title}\n${clipMultiline(res.text, maxChars)}`)}`;
+        const totalCost = Number(res.cost_usd ?? 0);
+        const totalMs = Number(res.elapsed_ms ?? 0);
         return {
           jsonrpc: "2.0",
           id,
           result: {
             content: [{ type: "text", text }],
             _meta: {
-              cogs_usd: Number(res.cost_usd ?? 0),
-              wall_ms: Number(res.elapsed_ms ?? 0),
+              cogs_usd: totalCost,
+              total_cost_usd: totalCost,
+              wall_ms: totalMs,
+              total_ms: totalMs,
+              mode: "fetch",
             },
           },
         };

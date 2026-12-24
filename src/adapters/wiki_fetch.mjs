@@ -7,9 +7,11 @@
  *
  * Pure Web-standard ESM (zero Node dependencies; Node >= 20 and Cloudflare Workers compatible).
  */
-import { clipMultiline, fetchWithTimeout } from "../core/utils.mjs";
+import { clipMultiline, fetchWithTimeout, sanitizePublicUrl } from "../core/utils.mjs";
 
 const WIKI_UA = "falconet/0.1 (hello@falconet.dev)";
+const MAX_WIKITEXT_CHARS = 250 * 1024;
+const ALLOWED_WIKI_HOSTS = new Set(["en.wikipedia.org", "en.m.wikipedia.org"]);
 
 const STOPWORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can", "could",
@@ -33,7 +35,8 @@ function tokenize(text) {
 export function isWikipediaUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || "").trim());
-    return /(?:^|\.)en\.wikipedia\.org$/i.test(u.hostname) && u.pathname.startsWith("/wiki/");
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    return ALLOWED_WIKI_HOSTS.has(u.hostname.toLowerCase()) && u.pathname.startsWith("/wiki/");
   } catch {
     return false;
   }
@@ -173,7 +176,7 @@ function stripWikiMarkup(raw) {
  * directly from raw MediaWiki wikitext (zero extra HTTP calls; rides inside the same API request!).
  */
 export function extractWikiInfoboxAndTables(wikitext, query = "", maxChars = 1600) {
-  const src = String(wikitext || "");
+  const src = String(wikitext || "").slice(0, MAX_WIKITEXT_CHARS);
   if (!src) return "";
   const parts = [];
   let used = 0;
@@ -301,16 +304,21 @@ export async function fetchWikipediaSections({
       return { ok: false, url: "", text: "", elapsed_ms: Math.round(performance.now() - t0), cost_usd: 0, error: "page_not_found" };
     }
 
-    const canonicalUrl = page.fullurl || `https://en.wikipedia.org/wiki/${encodeURIComponent(String(page.title || title).replace(/ /g, "_"))}`;
-    const wikitext = includeTables ? (page.revisions?.[0]?.slots?.main?.["*"] || "") : "";
+    const fallbackUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(String(page.title || title).replace(/ /g, "_"))}`;
+    const safeUrl = sanitizePublicUrl(page.fullurl || fallbackUrl);
+    const finalSafe = safeUrl.ok ? safeUrl : sanitizePublicUrl(fallbackUrl);
+    if (!finalSafe.ok) {
+      return { ok: false, url: "", text: "", elapsed_ms: Math.round(performance.now() - t0), cost_usd: 0, error: "invalid_url" };
+    }
+    const wikitext = includeTables ? String(page.revisions?.[0]?.slots?.main?.["*"] || "").slice(0, MAX_WIKITEXT_CHARS) : "";
     const structuredBlock = wikitext ? extractWikiInfoboxAndTables(wikitext, query || title, Math.min(1600, Math.floor(maxChars * 0.38))) : "";
     const proseBudget = structuredBlock ? Math.max(1200, maxChars - structuredBlock.length - 4) : maxChars;
     const selectedProse = extractRelevantWikiPassages(page.extract, query || title, proseBudget);
     const selected = [structuredBlock, selectedProse].filter(Boolean).join("\n\n");
     return {
       ok: Boolean(selected),
-      url: canonicalUrl,
-      host: "en.wikipedia.org",
+      url: finalSafe.url,
+      host: finalSafe.host || "en.wikipedia.org",
       title: `Wikipedia (Full): ${page.title || title}`,
       published_at: "",
       text: clipMultiline(selected, maxChars),
@@ -372,22 +380,27 @@ export async function searchAndFetchWikipedia({
     }
     const pages = Object.values((await exResp.json())?.query?.pages || {}).filter((p) => p && !p.missing && p.extract);
     const rankQ = matchQuery || q;
-    const results = pages.map((p) => {
-      const wt = p.revisions?.[0]?.slots?.main?.["*"] || "";
+    const results = [];
+    for (const p of pages) {
+      const fallbackUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(String(p.title || "").replace(/ /g, "_"))}`;
+      const safePrimary = sanitizePublicUrl(p.fullurl || fallbackUrl);
+      const finalSafe = safePrimary.ok ? safePrimary : sanitizePublicUrl(fallbackUrl);
+      if (!finalSafe.ok) continue;
+      const wt = String(p.revisions?.[0]?.slots?.main?.["*"] || "").slice(0, MAX_WIKITEXT_CHARS);
       const structuredBlock = wt ? extractWikiInfoboxAndTables(wt, rankQ, Math.min(1300, Math.floor(maxCharsPerPage * 0.38))) : "";
       const proseBudget = structuredBlock ? Math.max(1000, maxCharsPerPage - structuredBlock.length - 4) : maxCharsPerPage;
       const selected = [structuredBlock, extractRelevantWikiPassages(p.extract, rankQ, proseBudget)].filter(Boolean).join("\n\n");
-      return {
-        url: p.fullurl || `https://en.wikipedia.org/wiki/${encodeURIComponent(String(p.title || "").replace(/ /g, "_"))}`,
-        host: "en.wikipedia.org",
+      results.push({
+        url: finalSafe.url,
+        host: finalSafe.host || "en.wikipedia.org",
         title: `Wikipedia (Full): ${p.title || ""}`,
         published_at: "",
         text: clipMultiline(selected, maxCharsPerPage),
         origin: "structured",
         provider: "wikipedia-full",
         authority: 4.35,
-      };
-    });
+      });
+    }
 
     return { ok: true, results, elapsed_ms: Math.round(performance.now() - t0), cost_usd: 0 };
   } catch (err) {

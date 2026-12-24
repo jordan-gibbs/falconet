@@ -5,7 +5,15 @@
  *   - `pubmed`:    https://eutils.ncbi.nlm.nih.gov/entrez/eutils (biomedical citations)
  *   - `europepmc`: https://www.ebi.ac.uk/europepmc/webservices/rest/search (life-science abstracts & full-text metadata)
  */
-import { clipText, fetchWithTimeout } from "../core/utils.mjs";
+import { clipText, fetchWithTimeout, sanitizePublicUrl } from "../core/utils.mjs";
+
+function encodeSlashPath(raw) {
+  return String(raw || "")
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
 
 function rebuildAbstract(invertedIndex) {
   if (!invertedIndex || typeof invertedIndex !== "object") return "";
@@ -37,14 +45,17 @@ export async function searchOpenAlex({ query, contactEmail = "", timeoutMs = 450
       return { ok: false, adapter: "openalex", results: [], elapsed_ms: Math.round(performance.now() - t0), error: `HTTP ${resp.status}` };
     }
     const data = await resp.json();
-    const results = (data?.results || []).slice(0, 4).map((w) => {
+    const results = [];
+    for (const w of (data?.results || []).slice(0, 4)) {
+      const rawUrl = w.doi || w.id || "";
+      const safe = sanitizePublicUrl(rawUrl);
+      if (!safe.ok) continue;
       const authors = (w.authorships || []).slice(0, 4).map((a) => a.author?.display_name).filter(Boolean).join(", ");
       const venue = w.primary_location?.source?.display_name || "";
       const abs = rebuildAbstract(w.abstract_inverted_index);
-      const url = w.doi || w.id || "";
-      return {
-        url,
-        host: url.includes("doi.org") ? "doi.org" : "openalex.org",
+      results.push({
+        url: safe.url,
+        host: safe.host || "openalex.org",
         title: `${w.display_name || "Paper"} (${w.publication_year || ""})`,
         published_at: String(w.publication_date || w.publication_year || "").slice(0, 10),
         text: clipText(
@@ -54,8 +65,8 @@ export async function searchOpenAlex({ query, contactEmail = "", timeoutMs = 450
         origin: "structured",
         provider: "openalex",
         authority: 4.6,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "openalex", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
     return { ok: false, adapter: "openalex", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };
@@ -101,9 +112,11 @@ export async function searchArxiv({ query, timeoutMs = 4500, fetchImpl = fetch }
       const published = xmlTag(block, "published").slice(0, 10);
       const authors = [...block.matchAll(/<author>\s*<name>([^<]+)<\/name>/gi)].slice(0, 4).map((a) => a[1].trim()).join(", ");
       if (!arxivId || !title) continue;
+      const safe = sanitizePublicUrl(`https://arxiv.org/abs/${encodeSlashPath(arxivId)}`);
+      if (!safe.ok) continue;
       results.push({
-        url: `https://arxiv.org/abs/${arxivId}`,
-        host: "arxiv.org",
+        url: safe.url,
+        host: safe.host || "arxiv.org",
         title: `arXiv:${arxivId} - ${title}`,
         published_at: published,
         text: clipText(`arXiv:${arxivId} | Title: ${title} | Authors: ${authors || "n/a"} | Published: ${published} | Abstract: ${summary}`, 1200),
@@ -143,9 +156,11 @@ export async function searchPubMed({ query, timeoutMs = 4500, fetchImpl = fetch 
       if (!rec?.title) continue;
       const authors = (rec.authors || []).slice(0, 4).map((a) => a.name).filter(Boolean).join(", ");
       const doiObj = (rec.articleids || []).find((a) => a.idtype === "doi");
+      const safe = sanitizePublicUrl(`https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(id)}/`);
+      if (!safe.ok) continue;
       results.push({
-        url: `https://pubmed.ncbi.nlm.nih.gov/${id}/`,
-        host: "pubmed.ncbi.nlm.nih.gov",
+        url: safe.url,
+        host: safe.host || "pubmed.ncbi.nlm.nih.gov",
         title: `PubMed PMID ${id}: ${rec.title}`,
         published_at: String(rec.pubdate || "").slice(0, 10),
         text: clipText(
@@ -182,16 +197,19 @@ export async function searchEuropePmc({ query, timeoutMs = 4500, fetchImpl = fet
       return { ok: false, adapter: "europepmc", results: [], elapsed_ms: Math.round(performance.now() - t0), error: `HTTP ${resp.status}` };
     }
     const data = await resp.json();
-    const results = (data?.resultList?.result || []).slice(0, 4).map((r) => {
-      const url = r.pmcid
-        ? `https://europepmc.org/article/PMC/${r.pmcid}`
+    const results = [];
+    for (const r of (data?.resultList?.result || []).slice(0, 4)) {
+      const rawUrl = r.pmcid
+        ? `https://europepmc.org/article/PMC/${encodeURIComponent(r.pmcid)}`
         : r.doi
-          ? `https://doi.org/${r.doi}`
-          : `https://europepmc.org/article/${r.source || "MED"}/${r.id}`;
+          ? `https://doi.org/${encodeSlashPath(r.doi)}`
+          : `https://europepmc.org/article/${encodeURIComponent(r.source || "MED")}/${encodeURIComponent(r.id || "")}`;
+      const safe = sanitizePublicUrl(rawUrl);
+      if (!safe.ok) continue;
       const abs = String(r.abstractText || "").replace(/<[^>]+>/g, " ");
-      return {
-        url,
-        host: url.includes("doi.org") ? "doi.org" : "europepmc.org",
+      results.push({
+        url: safe.url,
+        host: safe.host || "europepmc.org",
         title: `${r.title || "Article"} (${r.pubYear || ""})`,
         published_at: String(r.firstPublicationDate || r.pubYear || "").slice(0, 10),
         text: clipText(
@@ -201,8 +219,8 @@ export async function searchEuropePmc({ query, timeoutMs = 4500, fetchImpl = fet
         origin: "structured",
         provider: "europepmc",
         authority: 4.6,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "europepmc", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
     return { ok: false, adapter: "europepmc", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };
@@ -228,15 +246,18 @@ export async function searchCrossref({ query, contactEmail = "", timeoutMs = 450
     }
     const data = await resp.json();
     const items = data?.message?.items || [];
-    const results = items.slice(0, 4).map((w) => {
+    const results = [];
+    for (const w of items.slice(0, 4)) {
       const title = Array.isArray(w.title) ? w.title[0] : w.title || "Work";
       const authors = (w.author || []).slice(0, 4).map((a) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean).join(", ");
       const yr = w.issued?.["date-parts"]?.[0]?.[0] || "";
       const journal = Array.isArray(w["container-title"]) ? w["container-title"][0] : "";
-      const url = w.DOI ? `https://doi.org/${w.DOI}` : w.URL || "";
-      return {
-        url,
-        host: "doi.org",
+      const rawUrl = w.DOI ? `https://doi.org/${encodeSlashPath(w.DOI)}` : w.URL || "";
+      const safe = sanitizePublicUrl(rawUrl);
+      if (!safe.ok) continue;
+      results.push({
+        url: safe.url,
+        host: safe.host || "doi.org",
         title: `${title} (${yr})`,
         published_at: yr ? `${yr}-01-01` : "",
         text: clipText(
@@ -246,8 +267,8 @@ export async function searchCrossref({ query, contactEmail = "", timeoutMs = 450
         origin: "structured",
         provider: "crossref",
         authority: 4.6,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "crossref", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
     return { ok: false, adapter: "crossref", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };

@@ -49,13 +49,25 @@ function parseArgs(argv) {
   return opts;
 }
 
+const SAFE_REL_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+
 function cleanRelDir(relDir) {
-  return String(relDir || "")
+  const normalized = String(relDir || "")
     .replace(/\\/g, "/")
-    .replace(/^\/+|\/+$/g, "")
-    .split("/")
-    .filter((seg) => seg && seg !== "." && seg !== "..")
-    .join("/");
+    .replace(/^\/+|\/+$/g, "");
+  if (!normalized) return "";
+  const segments = normalized.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || !SAFE_REL_SEGMENT_RE.test(seg)) {
+      throw new Error(`Unsafe rel_dir segment in tree.json: "${relDir}"`);
+    }
+  }
+  return segments.join("/");
+}
+
+function isRealPathInside(realTarget, realRoot) {
+  const rel = path.relative(realRoot, realTarget);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 function sha256Hex(buf) {
@@ -121,7 +133,13 @@ function main() {
     throw new Error(`tree.json not found at ${treeSrcPath}`);
   }
 
-  const treeRaw = fs.readFileSync(treeSrcPath);
+  const srcRealRoot = fs.realpathSync(opts.src);
+  const realTreeSrcPath = fs.realpathSync(treeSrcPath);
+  if (!isRealPathInside(realTreeSrcPath, srcRealRoot)) {
+    throw new Error(`Refusing to read tree.json outside source root: ${treeSrcPath}`);
+  }
+
+  const treeRaw = fs.readFileSync(realTreeSrcPath);
   const tree = JSON.parse(treeRaw.toString("utf8"));
   const allNodes = Array.isArray(tree?.nodes) ? tree.nodes : [];
   const activeNodes = allNodes.filter((n) => n && n.path && n.rel_dir && n.status !== "disabled");
@@ -154,7 +172,12 @@ function main() {
       continue;
     }
 
-    const raw = fs.readFileSync(bundleSrc);
+    const realBundleSrc = fs.realpathSync(bundleSrc);
+    if (!isRealPathInside(realBundleSrc, srcRealRoot)) {
+      throw new Error(`Refusing to read bundle outside source root: ${node.rel_dir}`);
+    }
+
+    const raw = fs.readFileSync(realBundleSrc);
     const outPath = path.join(opts.out, safeRel, "bundle.json");
     if (!opts.dryRun) {
       fs.mkdirSync(path.dirname(outPath), { recursive: true });

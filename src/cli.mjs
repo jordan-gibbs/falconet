@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { inspectCustomSources } from "./adapters/custom_sources.mjs";
 import { parseLocalDocsDirs } from "./adapters/local_docs.mjs";
 import { resolveDecisionModels } from "./core/decisions.mjs";
-import { loadNodeEnv, resolveRuntimeKeys } from "./core/env.mjs";
+import { getGlobalEnvPath, loadNodeEnv, resolveRuntimeKeys } from "./core/env.mjs";
 import { LLM_PROVIDER_CATALOG, resolveLlmBackend } from "./core/llm.mjs";
 import { ask, fetchPage, listAdapters, search } from "./engine/pipeline.mjs";
 import { startLocalHttpServer } from "./mcp/http.mjs";
@@ -34,6 +34,7 @@ await loadNodeEnv();
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STDIO_ENTRY = path.join(HERE, "mcp", "stdio.mjs").replace(/\\/g, "/");
 const CLI_ENTRY = path.join(HERE, "cli.mjs").replace(/\\/g, "/");
+const isEphemeralNpx = /(?:^|\/)_npx\//i.test(STDIO_ENTRY);
 
 const SEARCH_PROVIDER_SPECS = [
   {
@@ -236,8 +237,8 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
   const dryRun = hasFlag("--dry-run");
   const jsonMode = hasFlag("--json");
   const includeRules = !hasFlag("--no-rules");
-  const isEphemeralNpx = /(?:^|\/)_npx\//i.test(STDIO_ENTRY);
   const useNpx = hasFlag("--npx") || (isEphemeralNpx && !hasFlag("--local-path"));
+  const allowInsecureHttp = hasFlag("--allow-insecure-http");
   const clientSpec = flagVal("--client", flagVal("--clients", "claude,codex"));
   const scope = flagVal("--scope", "global");
   const httpUrl = flagVal("--http", "");
@@ -252,6 +253,7 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
       mode: httpUrl ? "http" : "stdio",
       httpUrl,
       useNpx,
+      allowInsecureHttp,
       includeRules,
       dryRun,
       uninstall,
@@ -383,11 +385,19 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
     decisionMode = "Heuristic <1ms lane router + BM25/authority filter (zero OpenRouter key needed)";
   }
 
-  const snippets = {
-    claudeCode: `claude mcp add -s user falconet -- node "${STDIO_ENTRY}"`,
-    codexCli: `codex mcp add falconet -- node "${STDIO_ENTRY}"`,
-    localHttp: `node "${CLI_ENTRY}" serve --port 8790`,
-  };
+  const globalEnvPath = getGlobalEnvPath();
+  const npxMcpSnippet = process.platform === "win32" ? "cmd /c npx -y falconet mcp" : "npx -y falconet mcp";
+  const snippets = isEphemeralNpx
+    ? {
+        claudeCode: `claude mcp add -s user falconet -- ${npxMcpSnippet}`,
+        codexCli: `codex mcp add falconet -- ${npxMcpSnippet}`,
+        localHttp: "npx -y falconet serve --port 8790",
+      }
+    : {
+        claudeCode: `claude mcp add -s user falconet -- node "${STDIO_ENTRY}"`,
+        codexCli: `codex mcp add falconet -- node "${STDIO_ENTRY}"`,
+        localHttp: `node "${CLI_ENTRY}" serve --port 8790`,
+      };
 
   if (hasFlag("--json")) {
     console.log(
@@ -395,6 +405,7 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
         {
           ok: nodeOk && Boolean(report.activeLlm) && stdioReady,
           node: { version: nodeVersion, ok: nodeOk, required: ">=20.0.0" },
+          globalEnvPath,
           llm: report.activeLlm,
           decisionGate: {
             openrouterEnabled: Boolean(keys.openrouterKey),
@@ -451,6 +462,7 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
       console.log(`  Custom Sources:   ${extras}`);
     }
     console.log(`  MCP Readiness:    stdio=${stdioReady ? "ready" : "missing"}, http=${httpReady ? "ready" : "missing"}, tool=fast_verified_answer`);
+    console.log(`  Global .env: ${globalEnvPath}`);
     console.log("");
     console.log("1-Line MCP Install Snippets:");
     console.log(`  Claude Code: ${snippets.claudeCode}`);
@@ -501,7 +513,10 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
   }
   const res = await fetchPage({ url: u });
   console.log(hasFlag("--json") ? JSON.stringify(res, null, 2) : `${res.title}\n${res.url}\n\n${res.text}`);
-} else {
+} else if (cmd === "--version" || cmd === "-v") {
+  console.log("falconet v0.1.0");
+  process.exit(0);
+} else if (cmd === "help" || cmd === "--help" || cmd === "-h") {
   console.log(`falconet v0.1.0
 
 Usage:
@@ -510,6 +525,7 @@ Usage:
     Options: --client claude|codex|cursor|windsurf|gemini|all (default: claude,codex)
              --scope global|local (default: global)
              --http <url>    Configure remote Streamable HTTP MCP instead of local stdio
+             --allow-insecure-http  Allow non-localhost http:// URL with --http
              --npx           Configure via "npx -y falconet mcp" (auto-enabled when run from npx)
              --local-path    Force absolute node path even when run from npx
              --no-rules      Skip CLAUDE.md / AGENTS.md routing rule updates
@@ -522,5 +538,11 @@ Usage:
   falconet sources              # List structured primary-data adapters
   falconet doctor [--json]      # Run live environment check and print MCP install commands
   falconet mcp                  # Start stdio MCP server
-  falconet serve [--port 8790]  # Start Streamable HTTP MCP server`);
+  falconet serve [--port 8790]  # Start Streamable HTTP MCP server
+  falconet --version            # Print version and exit
+  falconet --help               # Show this usage guide`);
+  process.exit(0);
+} else {
+  console.error(`Unknown command: ${cmd}\nRun "falconet --help" for usage.`);
+  process.exit(1);
 }

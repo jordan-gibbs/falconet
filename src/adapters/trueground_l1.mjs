@@ -10,7 +10,7 @@
  *   (c) `FALCONET_L1_BASE_URL` (HTTP fetch `<base>/tree.json` + `<base>/<rel_dir>/bundle.json`, cached in memory)
  *   (d) Local Node `fs` discovery (`TRUEGROUND_CARTRIDGES_DIR` or `./cartridges`)
  */
-import { getEnv } from "../core/env.mjs";
+import { getEnv, isCloudflareWorkerRuntime } from "../core/env.mjs";
 import { clipText, fetchWithTimeout, sanitizePublicUrl } from "../core/utils.mjs";
 
 const STOPWORDS = new Set([
@@ -119,7 +119,7 @@ async function parseR2Json(obj) {
 }
 
 async function resolveCartridgesDir(overrideDir = "", env = null) {
-  if (typeof process === "undefined" || !process.versions?.node) return "";
+  if (isCloudflareWorkerRuntime() || typeof process === "undefined" || !process.versions?.node) return "";
   try {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -259,6 +259,7 @@ async function loadBundle(idx, relDir, { env = null, fetchImpl = fetch } = {}) {
       if (!resp.ok) return null;
       parsed = await resp.json();
     } else if (idx.sourceType === "fs") {
+      if (isCloudflareWorkerRuntime() || typeof process === "undefined" || !process.versions?.node) return null;
       const fs = await import("node:fs");
       const path = await import("node:path");
       const fp = path.join(idx.dir, safeRel, "bundle.json");

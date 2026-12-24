@@ -4,7 +4,7 @@
  * - Supports single query or multi-query array (up to 3 queries) in one $0.005 call.
  * - Pure Web-standard ESM (zero Node deps; Node >= 20 and Cloudflare Workers compatible).
  */
-import { clipMultiline, isJunkUrl, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
+import { clipMultiline, isJunkUrl, redactSecrets, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
 
 export const PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search";
 export const PERPLEXITY_UNIT_USD = 0.005;
@@ -118,7 +118,7 @@ export async function perplexitySearch({
         results: [],
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 160)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 160)}`, [cleanKey]),
       };
     }
     const data = await resp.json();
@@ -156,7 +156,7 @@ export async function perplexitySearch({
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [cleanKey]),
     };
   } finally {
     clearTimeout(timer);

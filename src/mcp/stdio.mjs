@@ -11,8 +11,13 @@ import { handleMcpRequest } from "./handler.mjs";
 
 await loadNodeEnv();
 
+const MAX_FRAME_BYTES = 1024 * 1024;
+const MAX_CONCURRENT_FRAMES = 8;
+
 let buffer = Buffer.alloc(0);
 let useContentLength = false;
+let discardUntilNewline = false;
+const pendingFrames = [];
 let inFlight = 0;
 let stdinClosed = false;
 let stdoutBroken = false;
@@ -45,7 +50,7 @@ function writeMessage(obj, contentLength = useContentLength) {
 }
 
 function maybeExit() {
-  if (!stdinClosed || inFlight > 0 || exiting) return;
+  if (!stdinClosed || inFlight > 0 || pendingFrames.length > 0 || exiting) return;
   exiting = true;
   if (stdoutBroken) {
     process.exit(0);
@@ -89,16 +94,36 @@ async function dispatchRaw(frame) {
   }
 }
 
+function emitOversizedFrameError(contentLength) {
+  writeMessage(
+    {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: `Invalid Request: frame exceeds maximum size of ${MAX_FRAME_BYTES} bytes` },
+    },
+    contentLength
+  );
+}
+
+function pumpQueue() {
+  while (inFlight < MAX_CONCURRENT_FRAMES && pendingFrames.length > 0) {
+    const frame = pendingFrames.shift();
+    inFlight++;
+    dispatchRaw(frame)
+      .catch((err) => {
+        process.stderr.write(`[falconet mcp error] ${String(err?.message || err)}\n`);
+      })
+      .finally(() => {
+        inFlight--;
+        pumpQueue();
+        maybeExit();
+      });
+  }
+}
+
 function enqueueFrame(frame) {
-  inFlight++;
-  dispatchRaw(frame)
-    .catch((err) => {
-      process.stderr.write(`[falconet mcp error] ${String(err?.message || err)}\n`);
-    })
-    .finally(() => {
-      inFlight--;
-      maybeExit();
-    });
+  pendingFrames.push(frame);
+  pumpQueue();
 }
 
 function consumeBytes(count) {
@@ -112,6 +137,17 @@ function consumeBytes(count) {
 function extractFrames() {
   const frames = [];
   while (buffer.length > 0) {
+    if (discardUntilNewline) {
+      const nlIdx = buffer.indexOf(0x0a);
+      if (nlIdx === -1) {
+        buffer = Buffer.alloc(0);
+        break;
+      }
+      consumeBytes(nlIdx + 1);
+      discardUntilNewline = false;
+      continue;
+    }
+
     const strHead = buffer.subarray(0, Math.min(buffer.length, 64)).toString("utf8");
     if (/^(?:Content-Length|Content-Type):/i.test(strHead)) {
       useContentLength = true;
@@ -121,7 +157,13 @@ function extractFrames() {
         sepIdx = buffer.indexOf("\n\n");
         sepLen = 2;
       }
-      if (sepIdx === -1) break;
+      if (sepIdx === -1) {
+        if (buffer.length > MAX_FRAME_BYTES) {
+          emitOversizedFrameError(true);
+          buffer = Buffer.alloc(0);
+        }
+        break;
+      }
       const header = buffer.subarray(0, sepIdx).toString("utf8");
       const m = header.match(/Content-Length:\s*(\d+)/i);
       if (!m) {
@@ -132,6 +174,21 @@ function extractFrames() {
       if (!Number.isSafeInteger(len) || len < 0) {
         consumeBytes(sepIdx + sepLen);
         continue;
+      }
+      if (len > MAX_FRAME_BYTES) {
+        emitOversizedFrameError(true);
+        const bodyStart = sepIdx + sepLen;
+        if (buffer.length >= bodyStart + len) {
+          consumeBytes(bodyStart + len);
+          continue;
+        }
+        const remHead = buffer.subarray(bodyStart, Math.min(buffer.length, bodyStart + 64)).toString("utf8");
+        if (/^(?:Content-Length|Content-Type):/i.test(remHead)) {
+          consumeBytes(bodyStart);
+          continue;
+        }
+        buffer = Buffer.alloc(0);
+        break;
       }
       const bodyStart = sepIdx + sepLen;
       const total = bodyStart + len;
@@ -144,8 +201,20 @@ function extractFrames() {
       }
     } else {
       const nlIdx = buffer.indexOf(0x0a);
-      if (nlIdx === -1) break;
+      if (nlIdx === -1) {
+        if (buffer.length > MAX_FRAME_BYTES) {
+          emitOversizedFrameError(false);
+          buffer = Buffer.alloc(0);
+          discardUntilNewline = true;
+        }
+        break;
+      }
       const lineEnd = nlIdx > 0 && buffer[nlIdx - 1] === 0x0d ? nlIdx - 1 : nlIdx;
+      if (lineEnd > MAX_FRAME_BYTES) {
+        emitOversizedFrameError(false);
+        consumeBytes(nlIdx + 1);
+        continue;
+      }
       const line = buffer.subarray(0, lineEnd).toString("utf8");
       consumeBytes(nlIdx + 1);
       const trimmed = line.replace(/^\uFEFF/, "").trim();
@@ -167,7 +236,13 @@ function drainBuffer() {
 function onStdinClosed() {
   if (stdinClosed) return;
   stdinClosed = true;
-  if (buffer.length > 0) {
+  if (discardUntilNewline) {
+    buffer = Buffer.alloc(0);
+    discardUntilNewline = false;
+  } else if (buffer.length > MAX_FRAME_BYTES) {
+    emitOversizedFrameError(useContentLength);
+    buffer = Buffer.alloc(0);
+  } else if (buffer.length > 0) {
     const tail = buffer.toString("utf8").replace(/^\uFEFF/, "").trim();
     buffer = Buffer.alloc(0);
     if (tail && !/^(?:Content-Length|Content-Type):/i.test(tail)) {

@@ -6,10 +6,16 @@
  * - Works authenticated (`X-API-Key`, $0.004/req, 100k free/mo) OR keyless via `/public` endpoints.
  * - Pure Web-standard ESM (zero Node deps).
  */
-import { clipMultiline, isJunkUrl, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
+import { clipMultiline, isJunkUrl, redactSecrets, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
 
 export const KEENABLE_BASE_URL = "https://api.keenable.ai/v1";
 export const KEENABLE_USD_PER_CREDIT = 0.004;
+
+function isExcludedHost(host, excludeList) {
+  if (!host || !excludeList?.length) return false;
+  const h = String(host).toLowerCase();
+  return excludeList.some((d) => h === d || h.endsWith("." + d));
+}
 
 function normalizeDate(val) {
   if (!val) return "";
@@ -49,7 +55,9 @@ export async function keenableSearch({
   const q = String(query || "").replace(/\s+/g, " ").trim().slice(0, 300);
   if (!q) return { ok: true, provider: "keenable", results: [], elapsed_ms: 0, cost_usd: 0 };
 
-  const hasKey = Boolean(String(apiKey || "").trim());
+  const cleanKey = String(apiKey || "").trim();
+  const hasKey = Boolean(cleanKey);
+  const cleanedExclude = [...new Set((excludeDomains || []).map(cleanHost).filter(Boolean))].slice(0, 100);
   const runOnce = async (useAuth) => {
     const endpoint = useAuth ? `${KEENABLE_BASE_URL}/search` : `${KEENABLE_BASE_URL}/search/public`;
     const headers = {
@@ -57,7 +65,7 @@ export async function keenableSearch({
       "X-Keenable-Title": "falconet",
       "User-Agent": "falconet/0.1",
     };
-    if (useAuth) headers["X-API-Key"] = String(apiKey).trim();
+    if (useAuth) headers["X-API-Key"] = cleanKey;
 
     const body = {
       query: q,
@@ -71,8 +79,7 @@ export async function keenableSearch({
       if (publishedAfter && /^\d{4}-\d{2}-\d{2}$/.test(publishedAfter)) {
         body.published_after = publishedAfter;
       }
-      const ex = [...new Set((excludeDomains || []).map(cleanHost).filter(Boolean))].slice(0, 100);
-      if (ex.length) body.exclude_domains = ex;
+      if (cleanedExclude.length) body.exclude_domains = cleanedExclude;
       const sites = (includeDomains || []).map(cleanHost).filter(Boolean);
       if (sites.length === 1) body.site = sites[0];
     }
@@ -115,7 +122,7 @@ export async function keenableSearch({
         results: [],
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 140)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 140)}`, [cleanKey]),
       };
     }
     const data = await resp.json();
@@ -123,7 +130,7 @@ export async function keenableSearch({
     const results = [];
     for (const item of rawItems) {
       const safe = sanitizePublicUrl(item?.url);
-      if (!safe.ok || isJunkUrl(safe.url)) continue;
+      if (!safe.ok || isJunkUrl(safe.url) || isExcludedHost(safe.host, cleanedExclude)) continue;
       const rawText = String(item?.snippet || item?.description || "").trim();
       if (!rawText) continue;
       const entry = {
@@ -154,7 +161,7 @@ export async function keenableSearch({
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [cleanKey]),
     };
   }
 }
@@ -169,14 +176,15 @@ export async function keenableFetch({
   const safe = sanitizePublicUrl(url);
   if (!safe.ok) return { ok: false, url: "", text: "", error: "invalid_url", elapsed_ms: 0, cost_usd: 0 };
 
-  const hasKey = Boolean(String(apiKey || "").trim());
+  const cleanKey = String(apiKey || "").trim();
+  const hasKey = Boolean(cleanKey);
   const doFetch = async (useAuth) => {
     const endpoint = `${KEENABLE_BASE_URL}/fetch${useAuth ? "" : "/public"}?url=${encodeURIComponent(safe.url)}`;
     const headers = {
       "X-Keenable-Title": "falconet",
       "User-Agent": "falconet/0.1",
     };
-    if (useAuth) headers["X-API-Key"] = String(apiKey).trim();
+    if (useAuth) headers["X-API-Key"] = cleanKey;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -203,7 +211,7 @@ export async function keenableFetch({
         text: "",
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 140)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 140)}`, [cleanKey]),
       };
     }
     const data = await resp.json();
@@ -228,7 +236,7 @@ export async function keenableFetch({
       text: "",
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [cleanKey]),
     };
   }
 }

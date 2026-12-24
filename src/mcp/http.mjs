@@ -5,8 +5,9 @@
  *   1. A Cloudflare Worker (`export default { fetch(request, env, ctx) }`)
  *   2. A local Node HTTP server (`startLocalHttpServer({ port })`)
  *
- * Hardened with authentication + BYOK header merging, sliding-window rate limits,
- * payload validation, tiered Edge Cache (memory + KV + Cache API), session telemetry,
+ * Hardened with authentication + strict BYOK isolation, sliding-window rate limits,
+ * streaming body caps, JSON-RPC batch bounds, CORS & DNS-rebinding protection,
+ * tiered Edge Cache (memory + KV + Cache API), structured session telemetry,
  * circuit-breaker visibility (`/v1/stats`), and Cloudflare Analytics Engine events.
  */
 import { ask, askBatch, listAdapters, search } from "../engine/pipeline.mjs";
@@ -22,9 +23,11 @@ import {
 } from "../core/telemetry.mjs";
 
 const MAX_LOCAL_BODY_BYTES = 256 * 1024;
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+const MAX_JSONRPC_BATCH = 5;
+const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
+const BASE_CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
     "Content-Type, Authorization, X-API-Key, Mcp-Session-Id, X-OpenRouter-Key, X-Parallel-Key, X-Keenable-Key",
@@ -32,37 +35,115 @@ const CORS_HEADERS = {
     "Mcp-Session-Id, X-Falconet-Tokens-Saved, X-Falconet-Cogs-Usd, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset",
 };
 
-function jsonResp(data, status = 200, extraHeaders = {}) {
+function parseAllowedCorsOrigins(env) {
+  const raw = getEnv("FALCONET_CORS_ORIGIN", env, "").trim();
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function buildCorsHeaders(request, env, { isLocal = false } = {}) {
+  const headers = { ...BASE_CORS_HEADERS };
+  const allowed = parseAllowedCorsOrigins(env);
+  if (allowed.length === 0) {
+    return headers;
+  }
+  const reqOrigin = request?.headers?.get?.("origin")?.trim() || "";
+  if (allowed.includes("*")) {
+    headers["Access-Control-Allow-Origin"] = "*";
+    return headers;
+  }
+  if (reqOrigin && allowed.includes(reqOrigin)) {
+    headers["Access-Control-Allow-Origin"] = reqOrigin;
+    headers.Vary = "Origin";
+  } else if (!reqOrigin && !isLocal && allowed.length === 1) {
+    headers["Access-Control-Allow-Origin"] = allowed[0];
+    headers.Vary = "Origin";
+  } else {
+    headers.Vary = "Origin";
+  }
+  return headers;
+}
+
+function isAllowedLocalHostHeader(rawHost) {
+  const h = String(rawHost || "").trim();
+  if (!h) return false;
+  const m = h.match(/^(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i);
+  if (!m) return false;
+  if (m[2] !== undefined) {
+    const p = Number(m[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+  }
+  return true;
+}
+
+function isAllowedLocalOrigin(rawOrigin, hostHeader, env) {
+  const origin = String(rawOrigin || "").trim();
+  if (!origin) return true;
+  if (origin.toLowerCase() === `http://${String(hostHeader || "").trim().toLowerCase()}`) {
+    return true;
+  }
+  const allowed = parseAllowedCorsOrigins(env);
+  if (allowed.includes("*")) return true;
+  return allowed.includes(origin);
+}
+
+function jsonResp(data, status = 200, extraHeaders = {}, corsHeaders = BASE_CORS_HEADERS) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
+      ...corsHeaders,
       ...extraHeaders,
     },
   });
 }
 
-function emptyResp(status = 204, extraHeaders = {}) {
+function emptyResp(status = 204, extraHeaders = {}, corsHeaders = BASE_CORS_HEADERS) {
   return new Response(null, {
     status,
     headers: {
-      ...CORS_HEADERS,
+      ...corsHeaders,
       ...extraHeaders,
     },
   });
 }
 
+function parseValidSessionId(request) {
+  const existing = request?.headers?.get?.("mcp-session-id")?.trim() || "";
+  return existing && SESSION_ID_RE.test(existing) ? existing : "";
+}
+
 function resolveSessionId(request) {
-  const existing = request.headers.get("mcp-session-id")?.trim();
-  if (existing && existing.length <= 128) return existing;
+  const existing = parseValidSessionId(request);
+  if (existing) return existing;
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
   return `fn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function mergeEffectiveEnv(env, byokKeys) {
+function hasConfiguredAuthStore(env) {
+  if (getEnv("FALCONET_API_KEYS", env, "")) return true;
+  if (env && typeof env === "object" && (env.FALCONET_KEYS || env.LS_KEYS)) return true;
+  return false;
+}
+
+function mergeEffectiveEnv(env, auth) {
+  if (auth?.tier === "byok") {
+    return {
+      __strictByok: true,
+      OPENROUTER_API_KEY: auth.byokKeys?.openrouterKey || "",
+      PARALLEL_API_KEY: auth.byokKeys?.parallelKey || "",
+      KEENABLE_API_KEY: auth.byokKeys?.keenableKey || "",
+      FALCONET_LLM_PROVIDER: "openrouter",
+      FALCONET_WEB_STRATEGY: "smart",
+      FALCONET_KEENABLE_MODE: "auto",
+    };
+  }
+  const byokKeys = auth?.byokKeys;
   if (!byokKeys?.openrouterKey && !byokKeys?.parallelKey && !byokKeys?.keenableKey) {
     return env;
   }
@@ -92,79 +173,138 @@ function resolveRateLimitPerMin(auth, env) {
   return Math.max(1, Number(getEnv("FALCONET_RATE_LIMIT", env, "60")) || 60);
 }
 
+async function readJsonBodyWithLimit(request, maxBytes = MAX_JSON_BODY_BYTES) {
+  const contentLengthRaw = request?.headers?.get?.("content-length");
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined) {
+    const contentLength = Number(contentLengthRaw);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false, status: 413, error: "payload_too_large" };
+    }
+  }
+
+  let rawText = "";
+  try {
+    if (request?.body && typeof request.body.getReader === "function") {
+      const reader = request.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              try {
+                await reader.cancel();
+              } catch {}
+              return { ok: false, status: 413, error: "payload_too_large" };
+            }
+            rawText += decoder.decode(value, { stream: true });
+          }
+        }
+        rawText += decoder.decode();
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    } else {
+      rawText = await request.text();
+      const byteLen = new TextEncoder().encode(rawText).byteLength;
+      if (byteLen > maxBytes) {
+        return { ok: false, status: 413, error: "payload_too_large" };
+      }
+    }
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+
+  try {
+    const data = JSON.parse(rawText);
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+}
+
 function extractMcpToolTelemetry(reqMsg, respMsg) {
   if (!reqMsg || reqMsg.method !== "tools/call" || !respMsg || !respMsg.result || respMsg.result.isError) {
     return null;
   }
-  const rawName = String(reqMsg.params?.name || "").trim();
-  const isAskTool = rawName === "fast_verified_answer" || rawName === "ask" || rawName === "answer";
   const meta = respMsg.result._meta && typeof respMsg.result._meta === "object" ? respMsg.result._meta : null;
-  const text = String(respMsg.result.content?.[0]?.text || "");
-
-  const parseNum = (re) => {
-    const m = text.match(re);
-    if (!m) return null;
-    const n = Number(String(m[1]).replace(/,/g, ""));
-    return Number.isFinite(n) ? n : null;
-  };
-
-  const cogsUsd =
-    meta?.total_cost_usd !== undefined
-      ? Number(meta.total_cost_usd)
-      : meta?.cogs_usd !== undefined
-        ? Number(meta.cogs_usd)
-        : parseNum(/\bcogs=\$?([0-9.]+)/i);
-
-  const wallMs =
-    meta?.total_ms !== undefined ? Number(meta.total_ms) : parseNum(/\bwall=([0-9]+)ms/i);
-
-  const returnedTokens =
-    meta?.returned_tokens_est !== undefined
-      ? Number(meta.returned_tokens_est)
-      : parseNum(/\breturned_tok~([0-9,]+)/i);
-
-  const batchCount =
-    meta?.count !== undefined
-      ? Math.max(1, Number(meta.count))
-      : meta?.batch_count !== undefined
-        ? Math.max(1, Number(meta.batch_count))
-        : Math.max(1, parseNum(/\bbatch=([0-9]+)/i) || 1);
-
-  const cacheHit =
-    meta?.cache_hit !== undefined ? Boolean(meta.cache_hit) : /\bcache=hit\b/i.test(text);
-
-  let adaptersUsed = [];
-  if (Array.isArray(meta?.adapters_used)) {
-    adaptersUsed = meta.adapters_used;
-  } else {
-    const mStruct = text.match(/\bstructured=([a-z0-9_,-]+)/i);
-    if (mStruct && mStruct[1] && mStruct[1].toLowerCase() !== "none") {
-      adaptersUsed = mStruct[1].split(",").map((s) => s.trim()).filter(Boolean);
-    }
-  }
-
-  if (cogsUsd === null && returnedTokens === null && !isAskTool) {
+  if (!meta) {
     return null;
   }
 
-  const safeCogs = Math.max(0, Number(cogsUsd || 0));
-  const safeWall = Math.max(0, Number(wallMs || 0));
-  const safeReturned = returnedTokens !== null ? Math.max(0, returnedTokens) : 800 * batchCount;
+  const rawName = String(reqMsg.params?.name || "").trim();
+  const isAskTool = rawName === "fast_verified_answer" || rawName === "ask" || rawName === "answer";
 
-  const savings = isAskTool
-    ? meta?.savings && typeof meta.savings.frontier_tokens_saved_est === "number"
-      ? meta.savings
-      : estimateFrontierSavings({
-          returnedTokens: safeReturned,
-          batchCount,
-          cogsUsd: safeCogs,
-        })
-    : null;
+  const cogsRaw =
+    meta.total_cost_usd !== undefined
+      ? Number(meta.total_cost_usd)
+      : meta.cogs_usd !== undefined
+        ? Number(meta.cogs_usd)
+        : null;
+
+  const wallRaw =
+    meta.total_ms !== undefined
+      ? Number(meta.total_ms)
+      : meta.wall_ms !== undefined
+        ? Number(meta.wall_ms)
+        : 0;
+
+  const returnedRaw =
+    meta.returned_tokens_est !== undefined && Number.isFinite(Number(meta.returned_tokens_est))
+      ? Number(meta.returned_tokens_est)
+      : null;
+
+  const batchCountRaw =
+    meta.count !== undefined
+      ? Number(meta.count)
+      : meta.batch_count !== undefined
+        ? Number(meta.batch_count)
+        : 1;
+  const batchCount = Math.max(1, Number.isFinite(batchCountRaw) ? Math.trunc(batchCountRaw) : 1);
+
+  const cacheHit = Boolean(meta.cache_hit);
+  const adaptersUsed = Array.isArray(meta.adapters_used)
+    ? meta.adapters_used.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+
+  if (cogsRaw === null && returnedRaw === null && !isAskTool) {
+    return null;
+  }
+
+  const safeCogs = cogsRaw !== null && Number.isFinite(cogsRaw) ? Math.max(0, cogsRaw) : 0;
+  const safeWall = Number.isFinite(wallRaw) ? Math.max(0, wallRaw) : 0;
+  const safeReturned = returnedRaw !== null ? Math.max(0, returnedRaw) : 800 * batchCount;
+
+  let savings = null;
+  if (isAskTool) {
+    if (meta.savings && typeof meta.savings.frontier_tokens_saved_est === "number") {
+      savings = meta.savings;
+    } else {
+      const computed = estimateFrontierSavings({
+        returnedTokens: safeReturned,
+        batchCount,
+        cogsUsd: safeCogs,
+      });
+      if (meta.tokens_saved_est !== undefined && Number.isFinite(Number(meta.tokens_saved_est))) {
+        savings = {
+          ...computed,
+          frontier_tokens_saved_est: Math.max(0, Math.round(Number(meta.tokens_saved_est))),
+        };
+      } else {
+        savings = computed;
+      }
+    }
+  }
 
   return {
     isAskTool,
-    alreadyRecorded: Boolean(meta?._metrics_recorded),
-    mode: String(reqMsg.params?.arguments?.mode || meta?.mode || "auto"),
+    alreadyRecorded: Boolean(meta._metrics_recorded),
+    mode: String(meta.mode || reqMsg.params?.arguments?.mode || "auto"),
     syntheticResult: {
       ok: true,
       telemetry: {
@@ -186,9 +326,13 @@ function extractMcpToolTelemetry(reqMsg, respMsg) {
   };
 }
 
-export async function handleHttpRequest(request, env = null, ctx = null) {
+export async function handleHttpRequest(request, env = null, ctx = null, opts = {}) {
+  const corsHeaders = buildCorsHeaders(request, env, { isLocal: Boolean(opts?.isLocal) });
+  const json = (data, status = 200, extraHeaders = {}) => jsonResp(data, status, extraHeaders, corsHeaders);
+  const empty = (status = 204, extraHeaders = {}) => emptyResp(status, extraHeaders, corsHeaders);
+
   if (request.method === "OPTIONS") {
-    return emptyResp(204);
+    return empty(204);
   }
 
   const url = new URL(request.url);
@@ -196,7 +340,7 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
 
   // Public operational & discovery routes
   if (request.method === "GET" && (path === "/health" || path === "/")) {
-    return jsonResp({
+    return json({
       ok: true,
       service: MCP_SERVER_INFO.name,
       version: MCP_SERVER_INFO.version,
@@ -206,11 +350,18 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
   }
 
   if (request.method === "GET" && path === "/v1/sources") {
-    return jsonResp({ ok: true, adapters: listAdapters() });
+    return json({ ok: true, adapters: listAdapters() });
   }
 
   if (request.method === "GET" && path === "/v1/stats") {
-    return jsonResp({
+    const publicStats = ["1", "true", "yes"].includes(getEnv("FALCONET_PUBLIC_STATS", env, "").toLowerCase());
+    if (hasConfiguredAuthStore(env) && !publicStats) {
+      const statsAuth = await authenticateRequest(request, env, { socketIp: opts?.socketIp });
+      if (!statsAuth.ok || statsAuth.tier === "byok" || statsAuth.isDemo) {
+        return json({ ok: false, error: statsAuth.error || "unauthorized" }, statsAuth.status || 401);
+      }
+    }
+    return json({
       ok: true,
       metrics: defaultMetrics.snapshot(),
       breakers: defaultBreakers.snapshot(),
@@ -219,7 +370,7 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
 
   // Streamable HTTP MCP transport lifecycle methods
   if (request.method === "GET" && (path === "/mcp" || path === "/v1/mcp")) {
-    return jsonResp(
+    return json(
       {
         ok: false,
         error: "method_not_allowed",
@@ -230,24 +381,21 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
     );
   }
 
-  if (request.method === "DELETE" && (path === "/mcp" || path === "/v1/mcp")) {
-    const sid = request.headers.get("mcp-session-id")?.trim();
-    return emptyResp(204, sid ? { "Mcp-Session-Id": sid } : {});
-  }
-
+  const isMcpDelete = request.method === "DELETE" && (path === "/mcp" || path === "/v1/mcp");
   const isMcpPost = request.method === "POST" && (path === "/mcp" || path === "/v1/mcp");
   const isAskPost = request.method === "POST" && path === "/v1/ask";
   const isSearchPost = request.method === "POST" && path === "/v1/search";
+  const isMcpRoute = isMcpPost || isMcpDelete;
 
-  if (!isMcpPost && !isAskPost && !isSearchPost) {
-    return jsonResp({ ok: false, error: "not_found" }, 404);
+  if (!isMcpDelete && !isMcpPost && !isAskPost && !isSearchPost) {
+    return json({ ok: false, error: "not_found" }, 404);
   }
 
   // Authenticate & extract optional BYOK keys
-  const auth = await authenticateRequest(request, env);
+  const auth = await authenticateRequest(request, env, { socketIp: opts?.socketIp });
   if (!auth.ok) {
     const status = auth.status || 401;
-    const payload = isMcpPost
+    const payload = isMcpRoute
       ? {
           ok: false,
           jsonrpc: "2.0",
@@ -255,7 +403,7 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
           error: { code: -32001, message: auth.error || "unauthorized" },
         }
       : { ok: false, error: auth.error || "unauthorized" };
-    return jsonResp(payload, status);
+    return json(payload, status);
   }
 
   // Sliding-window rate limit per caller keyId
@@ -269,7 +417,7 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
 
   if (!rl.ok) {
     const retryAfterSec = String(Math.max(1, Math.ceil(rl.resetMs / 1000)));
-    const payload = isMcpPost
+    const payload = isMcpRoute
       ? {
           ok: false,
           jsonrpc: "2.0",
@@ -277,28 +425,39 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
           error: { code: -32029, message: "rate_limit_exceeded" },
         }
       : { ok: false, error: "rate_limit_exceeded", retry_after_ms: rl.resetMs };
-    return jsonResp(payload, 429, { ...rateHeaders, "Retry-After": retryAfterSec });
+    return json(payload, 429, { ...rateHeaders, "Retry-After": retryAfterSec });
   }
 
-  // Merge BYOK headers into a fresh env copy without mutating `env`
-  const effectiveEnv = mergeEffectiveEnv(env, auth.byokKeys);
-  const edgeCache = createEdgeCache({ env: effectiveEnv, ctx });
+  if (isMcpDelete) {
+    const sid = parseValidSessionId(request);
+    return empty(204, { ...rateHeaders, ...(sid ? { "Mcp-Session-Id": sid } : {}) });
+  }
+
+  // Isolate strict BYOK callers from server credentials, private sources, and shared cache
+  const effectiveEnv = mergeEffectiveEnv(env, auth);
+  const edgeCache = auth.tier === "byok" ? null : createEdgeCache({ env: effectiveEnv, ctx });
 
   // Streamable HTTP MCP JSON-RPC 2.0
   if (isMcpPost) {
     const sessionId = resolveSessionId(request);
     const mcpHeaders = { ...rateHeaders, "Mcp-Session-Id": sessionId };
 
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return jsonResp(
+    const parsedBody = await readJsonBodyWithLimit(request, MAX_JSON_BODY_BYTES);
+    if (!parsedBody.ok) {
+      if (parsedBody.status === 413) {
+        return json(
+          { ok: false, jsonrpc: "2.0", id: null, error: { code: -32600, message: "payload_too_large" } },
+          413,
+          mcpHeaders
+        );
+      }
+      return json(
         { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } },
         400,
         mcpHeaders
       );
     }
+    const body = parsedBody.data;
 
     let tokensSavedTotal = 0;
     let hasTokensSaved = false;
@@ -306,20 +465,6 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
     let hasCogsUsd = false;
 
     const processMcpItem = async (item) => {
-      if (item && typeof item === "object" && item.method === "tools/call") {
-        const rawName = String(item.params?.name || "").trim();
-        if (rawName === "fast_verified_answer" || rawName === "ask" || rawName === "answer") {
-          const valid = validateAskPayload(item.params?.arguments);
-          if (!valid.ok) {
-            return {
-              jsonrpc: "2.0",
-              id: item.id ?? null,
-              result: { content: [{ type: "text", text: `Error: ${valid.error}` }], isError: true },
-            };
-          }
-        }
-      }
-
       const res = await handleMcpRequest(item, { env: effectiveEnv, ctx, cache: edgeCache });
       const extracted = extractMcpToolTelemetry(item, res);
       if (extracted) {
@@ -352,6 +497,46 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
     };
 
     if (Array.isArray(body)) {
+      if (body.length === 0) {
+        return json(
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          400,
+          mcpHeaders
+        );
+      }
+      if (body.length > MAX_JSONRPC_BATCH) {
+        return json(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: `Batch size exceeds limit of ${MAX_JSONRPC_BATCH}` },
+          },
+          400,
+          mcpHeaders
+        );
+      }
+
+      // Charge rate limit per batch item beyond the first already charged above
+      for (let i = 1; i < body.length; i++) {
+        const itemRl = checkRateLimit(auth.keyId, { limitPerMin });
+        mcpHeaders["X-RateLimit-Limit"] = String(itemRl.limit);
+        mcpHeaders["X-RateLimit-Remaining"] = String(itemRl.remaining);
+        mcpHeaders["X-RateLimit-Reset"] = String(Math.ceil(itemRl.resetMs / 1000));
+        if (!itemRl.ok) {
+          const retryAfterSec = String(Math.max(1, Math.ceil(itemRl.resetMs / 1000)));
+          return json(
+            {
+              ok: false,
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32029, message: "rate_limit_exceeded" },
+            },
+            429,
+            { ...mcpHeaders, "Retry-After": retryAfterSec }
+          );
+        }
+      }
+
       const outs = [];
       for (const item of body) {
         const res = await processMcpItem(item);
@@ -359,21 +544,25 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
       }
       if (hasTokensSaved) mcpHeaders["X-Falconet-Tokens-Saved"] = String(Math.round(tokensSavedTotal));
       if (hasCogsUsd) mcpHeaders["X-Falconet-Cogs-Usd"] = cogsUsdTotal.toFixed(6);
-      return outs.length ? jsonResp(outs, 200, mcpHeaders) : emptyResp(202, mcpHeaders);
+      return outs.length ? json(outs, 200, mcpHeaders) : empty(202, mcpHeaders);
     }
 
     const res = await processMcpItem(body);
     if (hasTokensSaved) mcpHeaders["X-Falconet-Tokens-Saved"] = String(Math.round(tokensSavedTotal));
     if (hasCogsUsd) mcpHeaders["X-Falconet-Cogs-Usd"] = cogsUsdTotal.toFixed(6);
-    return res ? jsonResp(res, 200, mcpHeaders) : emptyResp(202, mcpHeaders);
+    return res ? json(res, 200, mcpHeaders) : empty(202, mcpHeaders);
   }
 
   // REST `/v1/ask`
   if (isAskPost) {
-    const body = await request.json().catch(() => null);
+    const parsedBody = await readJsonBodyWithLimit(request, MAX_JSON_BODY_BYTES);
+    if (!parsedBody.ok && parsedBody.status === 413) {
+      return json({ ok: false, error: "payload_too_large" }, 413, rateHeaders);
+    }
+    const body = parsedBody.ok ? parsedBody.data : null;
     const valid = validateAskPayload(body);
     if (!valid.ok) {
-      return jsonResp({ ok: false, error: valid.error }, 400, rateHeaders);
+      return json({ ok: false, error: valid.error }, 400, rateHeaders);
     }
 
     const res =
@@ -431,15 +620,19 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
       });
     }
 
-    return jsonResp(res, res?.ok ? 200 : 400, extraHeaders);
+    return json(res, res?.ok ? 200 : 400, extraHeaders);
   }
 
   // REST `/v1/search`
-  const body = await request.json().catch(() => null);
+  const parsedBody = await readJsonBodyWithLimit(request, MAX_JSON_BODY_BYTES);
+  if (!parsedBody.ok && parsedBody.status === 413) {
+    return json({ ok: false, error: "payload_too_large" }, 413, rateHeaders);
+  }
+  const body = parsedBody.ok ? parsedBody.data : null;
   const queryPayload = body && typeof body === "object" ? { question: body.query ?? body.question } : null;
   const valid = validateAskPayload(queryPayload);
   if (!valid.ok) {
-    return jsonResp({ ok: false, error: valid.error.replace(/^question/, "query") }, 400, rateHeaders);
+    return json({ ok: false, error: valid.error.replace(/^question/, "query") }, 400, rateHeaders);
   }
 
   const res = await search({
@@ -470,7 +663,7 @@ export async function handleHttpRequest(request, env = null, ctx = null) {
     });
   }
 
-  return jsonResp(res, res?.ok ? 200 : 400, extraHeaders);
+  return json(res, res?.ok ? 200 : 400, extraHeaders);
 }
 
 // Cloudflare Worker export
@@ -482,10 +675,32 @@ export default {
 
 // Local Node HTTP server helper
 export async function startLocalHttpServer({ port = 8790, host = "127.0.0.1", env = null } = {}) {
+  if (
+    typeof process === "undefined" ||
+    !process.versions?.node ||
+    globalThis.navigator?.userAgent === "Cloudflare-Workers"
+  ) {
+    throw new Error("startLocalHttpServer requires Node.js");
+  }
   await loadNodeEnv();
   const http = await import("node:http");
   const server = http.createServer(async (req, res) => {
     try {
+      const hostHeader = String(req.headers.host || "").trim();
+      if (!isAllowedLocalHostHeader(hostHeader)) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify({ ok: false, error: "forbidden_host" }));
+        return;
+      }
+
+      if (req.headers.origin && !isAllowedLocalOrigin(req.headers.origin, hostHeader, env)) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify({ ok: false, error: "forbidden_origin" }));
+        return;
+      }
+
       const chunks = [];
       let byteCount = 0;
       let tooLarge = false;
@@ -500,27 +715,38 @@ export async function startLocalHttpServer({ port = 8790, host = "127.0.0.1", en
       if (tooLarge) {
         res.statusCode = 413;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
-        res.end(JSON.stringify({ ok: false, error: "payload_too_large" }));
+        res.setHeader("Connection", "close");
+        res.end(JSON.stringify({ ok: false, error: "payload_too_large" }), () => {
+          req.destroy();
+        });
         return;
       }
       const rawBody = Buffer.concat(chunks);
-      const fullUrl = `http://${req.headers.host || `${host}:${port}`}${req.url || "/"}`;
+      const fullUrl = `http://${hostHeader}${req.url || "/"}`;
       const webReq = new Request(fullUrl, {
         method: req.method,
         headers: req.headers,
         body: req.method !== "GET" && req.method !== "HEAD" && rawBody.length ? rawBody : undefined,
       });
-      const webResp = await handleHttpRequest(webReq, env, null);
+      const socketIp = req.socket?.remoteAddress || "127.0.0.1";
+      const webResp = await handleHttpRequest(webReq, env, null, { socketIp, isLocal: true });
       res.statusCode = webResp.status;
       webResp.headers.forEach((v, k) => res.setHeader(k, v));
       const outBuf = Buffer.from(await webResp.arrayBuffer());
       res.end(outBuf);
-    } catch (err) {
-      res.statusCode = 500;
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+    } catch {
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+      }
+      if (!res.writableEnded) {
+        res.end(JSON.stringify({ ok: false, error: "internal_server_error" }));
+      }
     }
   });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
   await new Promise((resolve) => server.listen(port, host, resolve));
   return server;
 }

@@ -5,9 +5,9 @@
  *   - `usaspending`:      https://api.usaspending.gov/api/v2/search/spending_by_award/ (zero key, no "Bot" UA)
  *   - `courtlistener`:    https://www.courtlistener.com/api/rest/v4/search/ (optional token, graceful skip if 401)
  */
-import { clipText, fetchWithTimeout } from "../core/utils.mjs";
+import { clipText, fetchWithTimeout, sanitizePublicUrl } from "../core/utils.mjs";
 
-// Hyperresearch rule: USAspending & Treasury WAF reject User-Agents containing "Bot"
+// USAspending and Treasury WAF reject User-Agents containing "Bot"
 const GOV_UA = "Falconet/0.1 (+https://falconet.dev)";
 
 export async function searchFederalRegister({ query, timeoutMs = 4000, fetchImpl = fetch }) {
@@ -24,7 +24,14 @@ export async function searchFederalRegister({ query, timeoutMs = 4000, fetchImpl
       return { ok: false, adapter: "federal_register", results: [], elapsed_ms: Math.round(performance.now() - t0), error: `HTTP ${resp.status}` };
     }
     const data = await resp.json();
-    const results = (data?.results || []).slice(0, 4).map((doc) => {
+    const results = [];
+    for (const doc of (data?.results || []).slice(0, 4)) {
+      const fallbackUrl = doc.document_number
+        ? `https://www.federalregister.gov/d/${encodeURIComponent(doc.document_number)}`
+        : "";
+      const primarySafe = sanitizePublicUrl(doc.html_url || fallbackUrl);
+      const safe = primarySafe.ok ? primarySafe : sanitizePublicUrl(fallbackUrl);
+      if (!safe.ok) continue;
       const agencies = (doc.agencies || []).map((a) => a.name).filter(Boolean).join(", ");
       const details = [
         `Federal Register Document ${doc.document_number || ""} (${doc.type || "Document"})`,
@@ -36,17 +43,17 @@ export async function searchFederalRegister({ query, timeoutMs = 4000, fetchImpl
       ]
         .filter(Boolean)
         .join(" | ");
-      return {
-        url: doc.html_url || `https://www.federalregister.gov/d/${doc.document_number}`,
-        host: "federalregister.gov",
+      results.push({
+        url: safe.url,
+        host: safe.host || "federalregister.gov",
         title: String(doc.title || doc.document_number || "Federal Register Document"),
         published_at: String(doc.publication_date || "").slice(0, 10),
         text: clipText(details, 1200),
         origin: "structured",
         provider: "federal_register",
         authority: 4.8,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "federal_register", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
     return { ok: false, adapter: "federal_register", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };
@@ -191,14 +198,17 @@ export async function searchUsaSpending({ query, timeoutMs = 4500, fetchImpl = f
     }
     const data = await resp.json();
     const rows = data?.results || [];
-    const results = rows.slice(0, 4).map((r) => {
+    const results = [];
+    for (const r of rows.slice(0, 4)) {
       const amt = Number(r["Award Amount"] || 0);
-      const awardUrl = r.generated_internal_id
+      const rawAwardUrl = r.generated_internal_id
         ? `https://www.usaspending.gov/award/${encodeURIComponent(r.generated_internal_id)}`
         : "https://www.usaspending.gov/search";
-      return {
-        url: awardUrl,
-        host: "usaspending.gov",
+      const safe = sanitizePublicUrl(rawAwardUrl);
+      if (!safe.ok) continue;
+      results.push({
+        url: safe.url,
+        host: safe.host || "usaspending.gov",
         title: `USAspending Federal Award ${r["Award ID"] || ""}: ${r["Recipient Name"] || ""}`,
         published_at: String(r["Start Date"] || "").slice(0, 10),
         text: clipText(
@@ -208,8 +218,8 @@ export async function searchUsaSpending({ query, timeoutMs = 4500, fetchImpl = f
         origin: "structured",
         provider: "usaspending",
         authority: 4.8,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "usaspending", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
     return { ok: false, adapter: "usaspending", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };
@@ -218,7 +228,9 @@ export async function searchUsaSpending({ query, timeoutMs = 4500, fetchImpl = f
 
 export async function searchCourtListener({ query, apiToken = "", timeoutMs = 4000, fetchImpl = fetch }) {
   const t0 = performance.now();
-  if (!String(apiToken || "").trim()) {
+  const cleanToken = String(apiToken || "").trim();
+  const redactToken = (msg) => (cleanToken && cleanToken.length >= 4 ? String(msg || "").replaceAll(cleanToken, "[REDACTED]") : String(msg || ""));
+  if (!cleanToken) {
     return { ok: true, adapter: "courtlistener", results: [], elapsed_ms: 0, skipped: "requires COURTLISTENER_API_TOKEN" };
   }
   try {
@@ -227,8 +239,7 @@ export async function searchCourtListener({ query, apiToken = "", timeoutMs = 40
       type: "o",
       order_by: "score desc",
     });
-    const headers = { Accept: "application/json", "User-Agent": GOV_UA };
-    if (apiToken) headers.Authorization = `Token ${apiToken}`;
+    const headers = { Accept: "application/json", "User-Agent": GOV_UA, Authorization: `Token ${cleanToken}` };
 
     const resp = await fetchWithTimeout(
       `https://www.courtlistener.com/api/rest/v4/search/?${params.toString()}`,
@@ -240,23 +251,30 @@ export async function searchCourtListener({ query, apiToken = "", timeoutMs = 40
       return { ok: false, adapter: "courtlistener", results: [], elapsed_ms: Math.round(performance.now() - t0), error: `HTTP ${resp.status}` };
     }
     const data = await resp.json();
-    const results = (data?.results || []).slice(0, 4).map((r) => {
-      const absUrl = r.absolute_url ? `https://www.courtlistener.com${r.absolute_url}` : "https://www.courtlistener.com/";
+    const results = [];
+    for (const r of (data?.results || []).slice(0, 4)) {
+      const rawAbs = String(r.absolute_url || "").trim();
+      const candidateUrl = rawAbs.startsWith("/") && !rawAbs.startsWith("//")
+        ? `https://www.courtlistener.com${rawAbs}`
+        : rawAbs || "https://www.courtlistener.com/";
+      const safePrimary = sanitizePublicUrl(candidateUrl);
+      const safe = safePrimary.ok ? safePrimary : sanitizePublicUrl("https://www.courtlistener.com/");
+      if (!safe.ok) continue;
       const cite = Array.isArray(r.citation) ? r.citation.join(", ") : r.citation || "";
       const snippet = Array.isArray(r.opinions) && r.opinions[0]?.snippet ? r.opinions[0].snippet.replace(/<[^>]+>/g, "") : r.snippet || "";
-      return {
-        url: absUrl,
-        host: "courtlistener.com",
+      results.push({
+        url: safe.url,
+        host: safe.host || "courtlistener.com",
         title: `${r.caseName || "Court Opinion"} (${r.court || ""}, ${r.dateFiled || ""})`,
         published_at: String(r.dateFiled || "").slice(0, 10),
         text: clipText(`Case: ${r.caseName || ""} | Court: ${r.court || ""} | Filed: ${r.dateFiled || ""} | Citation: ${cite} | Docket: ${r.docketNumber || ""} | Excerpt: ${snippet}`, 1000),
         origin: "structured",
         provider: "courtlistener",
         authority: 4.7,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "courtlistener", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
-    return { ok: false, adapter: "courtlistener", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };
+    return { ok: false, adapter: "courtlistener", results: [], elapsed_ms: Math.round(performance.now() - t0), error: redactToken(err?.message || err) };
   }
 }

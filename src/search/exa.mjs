@@ -4,7 +4,7 @@
  * - Semantic + neural web search with query-relevant highlights (`fast` or `auto`).
  * - Pure Web-standard ESM (zero Node deps; Node >= 20 and Cloudflare Workers compatible).
  */
-import { clipMultiline, isJunkUrl, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
+import { clipMultiline, isJunkUrl, redactSecrets, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
 
 export const EXA_SEARCH_URL = "https://api.exa.ai/search";
 export const EXA_UNIT_USD = {
@@ -111,7 +111,7 @@ export async function exaSearch({
         results: [],
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 160)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 160)}`, [cleanKey]),
       };
     }
     const data = await resp.json();
@@ -153,7 +153,7 @@ export async function exaSearch({
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [cleanKey]),
     };
   } finally {
     clearTimeout(timer);

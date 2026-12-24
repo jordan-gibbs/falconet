@@ -64,6 +64,12 @@ export function formatAskForAgent(result, { showSavings = true } = {}) {
     verified.status === "answered" &&
     (t.evergreen_direct || (verified.verification?.quotes_verified ?? 0) >= 1);
 
+  const synthesisFailed =
+    verified.status === "not_found" ||
+    Boolean(t.synthesis_failed) ||
+    /^Pilot synthesis failed\b/i.test(String(verified.direct_answer || ""));
+  const canShowSavings = Boolean(showSavings && !synthesisFailed);
+
   const savedFromTelemetry = Number(t.frontier_tokens_saved_est || 0);
   const headerParts = [
     `[falconet | status=${verified.status || "answered"}`,
@@ -72,28 +78,35 @@ export function formatAskForAgent(result, { showSavings = true } = {}) {
     `as_of=${result.todayIso || ""}`,
     `quotes=${verified.verification?.quotes_verified ?? 0}/${verified.verification?.quotes_checked ?? 0}`,
   ];
-  if (showSavings && savedFromTelemetry > 0) {
+  if (canShowSavings && savedFromTelemetry > 0) {
     headerParts.push(`saved~${formatKTokens(savedFromTelemetry)}`);
   }
   const headerStatus = headerParts.join(" | ") + "]";
 
   const draft = `${headerStatus}\n${fencedBody}`;
   const returnedTokens = estimateTokens(draft) + 32;
-  const estSaved =
-    savedFromTelemetry > 0
+  const estSaved = canShowSavings
+    ? savedFromTelemetry > 0
       ? savedFromTelemetry
-      : estimateFrontierSavings({ returnedTokens, batchCount: 1 }).frontier_tokens_saved_est;
+      : estimateFrontierSavings({ returnedTokens, batchCount: 1 }).frontier_tokens_saved_est
+    : 0;
   const estPct = Math.round((estSaved / BASELINE_FRONTIER_WEB_TOKENS) * 100);
+
+  const structuredAdapters = Array.isArray(t.adapter_stats)
+    ? [...new Set(t.adapter_stats.filter((s) => Number(s?.hits || 0) > 0 && s?.adapter).map((s) => s.adapter))]
+    : Array.isArray(t.adapters_used)
+      ? t.adapters_used
+      : [];
 
   const footerParts = [
     `[telemetry: wall=${t.total_ms ?? 0}ms`,
     `cogs=$${Number(t.total_cost_usd || 0).toFixed(5)}`,
     `sources=${t.kept_sources ?? 0}/${t.raw_sources ?? 0}`,
-    t.adapters_used?.length ? `structured=${t.adapters_used.join(",")}` : "structured=none",
+    structuredAdapters.length ? `structured=${structuredAdapters.join(",")}` : "structured=none",
     `hop2=${t.hop2_ran ? "yes" : "no"}`,
     `returned_tok~${returnedTokens}`,
   ];
-  if (showSavings) {
+  if (canShowSavings) {
     footerParts.push(`est_agent_tokens_saved~${estSaved.toLocaleString("en-US")} (${estPct}%)`);
   }
   const footer = footerParts.join(" | ") + "]";
@@ -149,6 +162,14 @@ export function formatBatchAskForAgent(batchResult, { showSavings = true } = {})
 
   const fenced = fenceUntrusted(sections.join("\n\n"));
   const allAnswered = items.length > 0 && items.every((r) => r?.verified?.status === "answered");
+  const hasSuccessfulItem = items.some(
+    (r) =>
+      r?.verified?.status &&
+      r.verified.status !== "not_found" &&
+      !r?.telemetry?.synthesis_failed &&
+      !/^Pilot synthesis failed\b/i.test(String(r?.verified?.direct_answer || ""))
+  );
+  const canShowSavings = Boolean(showSavings && hasSuccessfulItem);
   const savedFromTelemetry = Number(t.frontier_tokens_saved_est || 0);
   const headerParts = [
     `[falconet | batch=${items.length}`,
@@ -156,7 +177,7 @@ export function formatBatchAskForAgent(batchResult, { showSavings = true } = {})
     `as_of=${batchResult.todayIso || ""}`,
     `quotes=${t.quotes_verified ?? 0}/${t.quotes_checked ?? 0}`,
   ];
-  if (showSavings && savedFromTelemetry > 0) {
+  if (canShowSavings && savedFromTelemetry > 0) {
     headerParts.push(`saved~${formatKTokens(savedFromTelemetry)}`);
   }
   const header = headerParts.join(" | ") + "]";
@@ -165,18 +186,24 @@ export function formatBatchAskForAgent(batchResult, { showSavings = true } = {})
   const retTok = estimateTokens(draft) + 32;
   const count = Math.max(1, items.length);
   const baseline = BASELINE_FRONTIER_WEB_TOKENS * count;
-  const estSaved =
-    savedFromTelemetry > 0
+  const estSaved = canShowSavings
+    ? savedFromTelemetry > 0
       ? savedFromTelemetry
-      : estimateFrontierSavings({ returnedTokens: retTok, batchCount: count }).frontier_tokens_saved_est;
+      : estimateFrontierSavings({ returnedTokens: retTok, batchCount: count }).frontier_tokens_saved_est
+    : 0;
   const estPct = Math.round((estSaved / baseline) * 100);
+  const batchStructured = Array.isArray(t.adapter_stats)
+    ? [...new Set(t.adapter_stats.filter((s) => Number(s?.hits || 0) > 0 && s?.adapter).map((s) => s.adapter))]
+    : Array.isArray(t.adapters_used)
+      ? t.adapters_used
+      : [];
   const footerParts = [
     `[telemetry: wall=${t.total_ms ?? 0}ms`,
     `cogs=$${Number(t.total_cost_usd || 0).toFixed(5)}`,
-    `structured=${(t.adapters_used || []).join(",") || "none"}`,
+    `structured=${batchStructured.join(",") || "none"}`,
     `returned_tok~${retTok}`,
   ];
-  if (showSavings) {
+  if (canShowSavings) {
     footerParts.push(`est_agent_tokens_saved~${estSaved.toLocaleString("en-US")} (${estPct}%)`);
   }
   const footer = footerParts.join(" | ") + "]";

@@ -6,9 +6,25 @@
  *   - `deps_dev`:         https://api.deps.dev/v3 (OpenSSF Scorecard, dependencies, advisories)
  *   - `huggingface`:      https://huggingface.co/api (models & datasets metadata)
  */
-import { clipText, fetchWithTimeout } from "../core/utils.mjs";
+import { clipText, fetchWithTimeout, sanitizePublicUrl } from "../core/utils.mjs";
 
 const TECH_UA = "falconet/0.1 (+https://falconet.dev)";
+const GH_OWNER_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+const GH_REPO_RE = /^[a-z0-9._-]{1,100}$/i;
+const PKG_STOPWORDS = new Set([
+  "the", "a", "an", "for", "in", "is", "are", "was", "were", "on", "of", "to", "by", "with", "from", "at",
+  "what", "which", "who", "how", "why", "when", "where", "version", "release", "latest", "stable", "lts",
+  "production", "published", "current", "package", "packages", "library", "libraries", "crate", "crates",
+  "module", "sdk", "downloads", "license", "dependencies", "install", "available", "new", "newest",
+]);
+
+function encodePathSegments(raw) {
+  return String(raw || "")
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
 
 export async function searchOsv({ query, timeoutMs = 4000, fetchImpl = fetch }) {
   const t0 = performance.now();
@@ -105,45 +121,69 @@ export async function searchOsv({ query, timeoutMs = 4000, fetchImpl = fetch }) 
 
 export async function searchGitHub({ query, token = "", timeoutMs = 4000, fetchImpl = fetch }) {
   const t0 = performance.now();
+  const cleanToken = String(token || "").trim();
+  const redactToken = (msg) => (cleanToken && cleanToken.length >= 4 ? String(msg || "").replaceAll(cleanToken, "[REDACTED]") : String(msg || ""));
   const headers = { Accept: "application/vnd.github+json", "User-Agent": TECH_UA };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (cleanToken) headers.Authorization = `Bearer ${cleanToken}`;
   const results = [];
 
   try {
     const q = String(query || "");
-    const repoMatch = q.match(/(?:github\.com\/|\b)([a-z0-9_.-]{2,39}\/[a-z0-9_.-]{2,60})\b/i);
+    const repoMatch = q.match(/(?:github\.com\/|\b)([a-z0-9_.-]{1,39}\/[a-z0-9_.-]{1,100})(?![a-z0-9_.-])/i);
     if (repoMatch && !/^(?:v\d|http|npm|pypi|api|src|docs)\//i.test(repoMatch[1])) {
       const slug = repoMatch[1].replace(/[.,;!?)]+$/, "");
-      const [repoResp, relResp] = await Promise.all([
-        fetchWithTimeout(`https://api.github.com/repos/${slug}`, { headers }, timeoutMs, fetchImpl),
-        fetchWithTimeout(`https://api.github.com/repos/${slug}/releases/latest`, { headers }, timeoutMs, fetchImpl),
-      ]);
-      if (repoResp.ok) {
-        const repo = await repoResp.json();
-        const rel = relResp.ok ? await relResp.json() : null;
-        const relStr = rel?.tag_name
-          ? `Latest release: ${rel.tag_name} (${String(rel.published_at || "").slice(0, 10)}) - ${clipText(rel.body || rel.name || "", 360)}`
-          : "";
-        results.push({
-          url: repo.html_url || `https://github.com/${slug}`,
-          host: "github.com",
-          title: `GitHub Repo ${repo.full_name} (${repo.stargazers_count?.toLocaleString("en-US") || 0} stars)`,
-          published_at: String(rel?.published_at || repo.pushed_at || "").slice(0, 10),
-          text: clipText(
-            `Repository: ${repo.full_name} | Stars: ${repo.stargazers_count} | Forks: ${repo.forks_count} | Language: ${repo.language || "n/a"} | License: ${repo.license?.spdx_id || "n/a"} | Archived: ${Boolean(repo.archived)} | Updated: ${String(repo.pushed_at || "").slice(0, 10)} | Description: ${repo.description || ""} | ${relStr}`,
-            1300
-          ),
-          origin: "structured",
-          provider: "github",
-          authority: 4.5,
-        });
+      const parts = slug.split("/");
+      const owner = parts.length === 2 ? parts[0] : "";
+      const repoName = parts.length === 2 ? parts[1] : "";
+      const validSlug =
+        parts.length === 2 &&
+        GH_OWNER_RE.test(owner) &&
+        GH_REPO_RE.test(repoName) &&
+        repoName !== "." &&
+        repoName !== "..";
+
+      if (validSlug) {
+        const encodedSlug = `${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
+        const [repoResp, relResp] = await Promise.all([
+          fetchWithTimeout(`https://api.github.com/repos/${encodedSlug}`, { headers }, timeoutMs, fetchImpl),
+          fetchWithTimeout(`https://api.github.com/repos/${encodedSlug}/releases/latest`, { headers }, timeoutMs, fetchImpl),
+        ]);
+        if (repoResp.ok) {
+          const repo = await repoResp.json();
+          const rel = relResp.ok ? await relResp.json() : null;
+          const relStr = rel?.tag_name
+            ? `Latest release: ${rel.tag_name} (${String(rel.published_at || "").slice(0, 10)}) - ${clipText(rel.body || rel.name || "", 360)}`
+            : "";
+          const fallbackUrl = `https://github.com/${encodedSlug}`;
+          const safeUrl = sanitizePublicUrl(repo.html_url || fallbackUrl);
+          const finalUrl = safeUrl.ok ? safeUrl : sanitizePublicUrl(fallbackUrl);
+          if (finalUrl.ok) {
+            results.push({
+              url: finalUrl.url,
+              host: finalUrl.host || "github.com",
+              title: `GitHub Repo ${repo.full_name} (${repo.stargazers_count?.toLocaleString("en-US") || 0} stars)`,
+              published_at: String(rel?.published_at || repo.pushed_at || "").slice(0, 10),
+              text: clipText(
+                `Repository: ${repo.full_name} | Stars: ${repo.stargazers_count} | Forks: ${repo.forks_count} | Language: ${repo.language || "n/a"} | License: ${repo.license?.spdx_id || "n/a"} | Archived: ${Boolean(repo.archived)} | Updated: ${String(repo.pushed_at || "").slice(0, 10)} | Description: ${repo.description || ""} | ${relStr}`,
+                1300
+              ),
+              origin: "structured",
+              provider: "github",
+              authority: 4.5,
+            });
+          }
+        }
       }
     }
 
     if (!results.length) {
       const cleanQ = q
         .replace(/\b(github|repo|repository|latest|release|version|what|is|the|stars|license)\b/gi, " ")
+        .replace(/[?!]+/g, " ")
         .replace(/\s+/g, " ")
+        .trim()
+        .replace(/(?:\s+\b(?:on|in|for|about)\b)+$/i, "")
+        .replace(/^\b(?:on|in|for|about)\b\s+/i, "")
         .trim()
         .slice(0, 120);
       if (cleanQ) {
@@ -156,9 +196,11 @@ export async function searchGitHub({ query, token = "", timeoutMs = 4000, fetchI
         if (resp.ok) {
           const data = await resp.json();
           for (const repo of (data?.items || []).slice(0, 3)) {
+            const safeUrl = sanitizePublicUrl(repo.html_url || "");
+            if (!safeUrl.ok) continue;
             results.push({
-              url: repo.html_url,
-              host: "github.com",
+              url: safeUrl.url,
+              host: safeUrl.host || "github.com",
               title: `GitHub: ${repo.full_name} (${repo.stargazers_count?.toLocaleString("en-US") || 0} stars)`,
               published_at: String(repo.pushed_at || "").slice(0, 10),
               text: clipText(
@@ -176,33 +218,45 @@ export async function searchGitHub({ query, token = "", timeoutMs = 4000, fetchI
 
     return { ok: true, adapter: "github", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
-    return { ok: false, adapter: "github", results, elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };
+    return { ok: false, adapter: "github", results, elapsed_ms: Math.round(performance.now() - t0), error: redactToken(err?.message || err) };
   }
 }
 
 function extractPackageCandidates(query) {
   const q = String(query || "");
   const out = [];
+  const pushCand = (system, rawName) => {
+    const name = String(rawName || "").replace(/[?,.:;)]+$/, "").trim();
+    if (name.length < 2) return;
+    if (PKG_STOPWORDS.has(name.toLowerCase())) return;
+    if (out.some((x) => x.name.toLowerCase() === name.toLowerCase() && x.system === system)) return;
+    out.push({ system, name });
+  };
+
   // Scoped npm packages like @clerk/clerk-react
   for (const m of q.matchAll(/(@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*)/gi)) {
-    out.push({ system: "npm", name: m[1].toLowerCase() });
+    pushCand("npm", m[1].toLowerCase());
   }
   // Explicit ecosystem + pkg name
   const mExplicit = q.match(/\b(npm|node|js|ts|pypi|pip|python|crates?\.io|cargo|rust)\s+(?:package|crate|library|module|sdk)?\s*`?([a-z0-9][a-z0-9._-]{1,50})`?/i);
   if (mExplicit) {
     const eco = mExplicit[1].toLowerCase();
     const sys = eco.startsWith("py") || eco === "pip" ? "pypi" : eco.startsWith("crate") || eco === "cargo" || eco === "rust" ? "cargo" : "npm";
-    const name = mExplicit[2].replace(/[?,.:;)]+$/, "");
-    if (!/^(?:the|a|an|for|in|is|version|latest|package|library)$/i.test(name)) {
-      out.push({ system: sys, name });
-    }
+    pushCand(sys, mExplicit[2]);
   }
-  // "latest version of <pkg>"
-  const mVer = q.match(/\b(?:latest\s+version|current\s+version|downloads?|license|dependencies)\s+(?:of|for)\s+(?:the\s+)?(?:npm|pypi|python|rust|cargo)?\s*`?([@a-z0-9][a-z0-9._/-]{1,50})`?/i);
+  // "latest <stable|lts|production|published|current>? version|release of <pkg>"
+  const mVer = q.match(
+    /\b(?:latest\s+(?:(?:stable|lts|production|published|current)\s+)?(?:version|release)|current\s+(?:(?:stable|lts|production|published)\s+)?(?:version|release)|downloads?|license|dependencies)\s+(?:of|for)\s+(?:the\s+)?(?:npm|pypi|python|rust|cargo)?\s*(?:package|crate|library|module|sdk)?\s*`?([@a-z0-9][a-z0-9._/-]{1,50})`?/i
+  );
   if (mVer) {
-    const name = mVer[1].replace(/[?,.:;)]+$/, "");
     const sys = /\b(pypi|python|pip)\b/i.test(q) ? "pypi" : /\b(rust|cargo|crate)\b/i.test(q) ? "cargo" : "npm";
-    if (!out.some((x) => x.name === name)) out.push({ system: sys, name });
+    pushCand(sys, mVer[1]);
+  }
+  // Reverse "<pkg> on (npm|pypi|crates.io|cargo)"
+  for (const mRev of q.matchAll(/`?([@a-z0-9][a-z0-9._/-]{1,50})`?\s+(?:package\s+|crate\s+)?on\s+(npm|pypi|crates\.io|cargo)\b/gi)) {
+    const eco = mRev[2].toLowerCase();
+    const sys = eco === "pypi" ? "pypi" : eco === "npm" ? "npm" : "cargo";
+    pushCand(sys, mRev[1]);
   }
   return out.slice(0, 2);
 }
@@ -223,9 +277,11 @@ export async function searchPackageRegistry({ query, timeoutMs = 4000, fetchImpl
         if (!metaResp.ok) return;
         const meta = await metaResp.json();
         const dl = dlResp.ok ? await dlResp.json() : null;
+        const safe = sanitizePublicUrl(`https://www.npmjs.com/package/${encodePathSegments(name)}`);
+        if (!safe.ok) return;
         results.push({
-          url: `https://www.npmjs.com/package/${name}`,
-          host: "npmjs.com",
+          url: safe.url,
+          host: safe.host || "npmjs.com",
           title: `npm package ${meta.name}@${meta.version}`,
           published_at: "",
           text: clipText(
@@ -242,9 +298,11 @@ export async function searchPackageRegistry({ query, timeoutMs = 4000, fetchImpl
         const data = await resp.json();
         const info = data?.info || {};
         const latestRel = data?.releases?.[info.version]?.[0];
+        const safe = sanitizePublicUrl(`https://pypi.org/project/${encodeURIComponent(name)}/`);
+        if (!safe.ok) return;
         results.push({
-          url: `https://pypi.org/project/${name}/`,
-          host: "pypi.org",
+          url: safe.url,
+          host: safe.host || "pypi.org",
           title: `PyPI package ${info.name} ${info.version}`,
           published_at: String(latestRel?.upload_time_iso_8601 || "").slice(0, 10),
           text: clipText(
@@ -260,9 +318,11 @@ export async function searchPackageRegistry({ query, timeoutMs = 4000, fetchImpl
         if (!resp.ok) return;
         const data = await resp.json();
         const c = data?.crate || {};
+        const safe = sanitizePublicUrl(`https://crates.io/crates/${encodeURIComponent(name)}`);
+        if (!safe.ok) return;
         results.push({
-          url: `https://crates.io/crates/${name}`,
-          host: "crates.io",
+          url: safe.url,
+          host: safe.host || "crates.io",
           title: `crates.io crate ${c.name} ${c.max_stable_version || c.newest_version || ""}`,
           published_at: String(c.updated_at || "").slice(0, 10),
           text: clipText(
@@ -353,13 +413,18 @@ export async function searchHuggingFace({ query, timeoutMs = 4000, fetchImpl = f
       return { ok: false, adapter: "huggingface", results: [], elapsed_ms: Math.round(performance.now() - t0), error: `HTTP ${resp.status}` };
     }
     const items = await resp.json();
-    const results = (Array.isArray(items) ? items : []).slice(0, 4).map((m) => {
-      const id = m.id || m.modelId || "";
+    const results = [];
+    for (const m of (Array.isArray(items) ? items : []).slice(0, 4)) {
+      const id = String(m.id || m.modelId || "").trim();
+      const encodedId = encodePathSegments(id);
+      if (!encodedId) continue;
       const licTag = (m.tags || []).find((t) => String(t).startsWith("license:")) || "";
-      const url = isDataset ? `https://huggingface.co/datasets/${id}` : `https://huggingface.co/${id}`;
-      return {
-        url,
-        host: "huggingface.co",
+      const rawUrl = isDataset ? `https://huggingface.co/datasets/${encodedId}` : `https://huggingface.co/${encodedId}`;
+      const safe = sanitizePublicUrl(rawUrl);
+      if (!safe.ok) continue;
+      results.push({
+        url: safe.url,
+        host: safe.host || "huggingface.co",
         title: `Hugging Face ${isDataset ? "Dataset" : "Model"}: ${id}`,
         published_at: String(m.lastModified || m.createdAt || "").slice(0, 10),
         text: clipText(
@@ -369,8 +434,8 @@ export async function searchHuggingFace({ query, timeoutMs = 4000, fetchImpl = f
         origin: "structured",
         provider: "huggingface",
         authority: 4.5,
-      };
-    });
+      });
+    }
     return { ok: true, adapter: "huggingface", results, elapsed_ms: Math.round(performance.now() - t0) };
   } catch (err) {
     return { ok: false, adapter: "huggingface", results: [], elapsed_ms: Math.round(performance.now() - t0), error: String(err?.message || err) };

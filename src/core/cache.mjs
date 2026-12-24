@@ -12,7 +12,7 @@
 export function normalizeCacheKey(query, mode = "auto", adapters = []) {
   const q = String(query || "")
     .toLowerCase()
-    .replace(/[^a-z0-9._/-]+/g, " ")
+    .replace(/[^\p{L}\p{N}._/-]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
   const aKey = [...new Set((adapters || []).map((x) => String(x).toLowerCase()))].sort().join(",");
@@ -74,9 +74,57 @@ function buildCacheApiUrl(namespace, key) {
   return `https://cache.falconet.dev/${ns}/${encodeURIComponent(String(key || ""))}`;
 }
 
-function safeKvKey(key) {
+function fnv1a32(str, seed, reverse = false) {
+  let h = seed >>> 0;
+  if (reverse) {
+    for (let i = str.length - 1; i >= 0; i--) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+  } else {
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function utf8ByteLength(str) {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(str).length;
+  }
+  return str.length;
+}
+
+function clipPrefixSafe(str, maxChars = 180, maxBytes = 460) {
+  let prefix = str.slice(0, maxChars);
+  // Avoid cutting in the middle of a UTF-16 surrogate pair
+  if (prefix.length > 0) {
+    const lastCode = prefix.charCodeAt(prefix.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      prefix = prefix.slice(0, -1);
+    }
+  }
+  while (prefix.length > 0 && utf8ByteLength(prefix) > maxBytes) {
+    prefix = prefix.slice(0, -1);
+    if (prefix.length > 0) {
+      const lastCode = prefix.charCodeAt(prefix.length - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        prefix = prefix.slice(0, -1);
+      }
+    }
+  }
+  return prefix;
+}
+
+export function safeKvKey(key) {
   const s = String(key || "");
-  return s.length <= 512 ? s : s.slice(0, 512);
+  if (s.length <= 200 && utf8ByteLength(s) <= 480) return s;
+  const h1 = fnv1a32(s, 0x811c9dc5, false);
+  const h2 = fnv1a32(`${s.length}:${s}`, 0x9e3779b9, true);
+  const prefix = clipPrefixSafe(s, 180, 460);
+  return `${prefix}#${h1}${h2}`;
 }
 
 /**

@@ -308,7 +308,7 @@ test("callUniversalLlmJson supports Anthropic native Messages API wire", async (
 test("callUniversalLlmJson supports Google Gemini native generateContent wire and redacts secrets on error", async () => {
   let captured = null;
   const mockFetch = async (url, init) => {
-    captured = { url, body: JSON.parse(init.body) };
+    captured = { url, headers: init.headers, body: JSON.parse(init.body) };
     return jsonResponse({
       modelVersion: "gemini-3.8-flash",
       candidates: [
@@ -316,7 +316,7 @@ test("callUniversalLlmJson supports Google Gemini native generateContent wire an
           finishReason: "STOP",
           content: {
             parts: [
-              { thought: true, text: "thinking scratchpad" },
+              { thought: true, text: '{"status":"answered","direct_answer":"should-not-leak-thought"}' },
               { text: '{"status":"answered","direct_answer":"gemini-ok"}' },
             ],
           },
@@ -342,19 +342,42 @@ test("callUniversalLlmJson supports Google Gemini native generateContent wire an
   assert.equal(res.wire, "gemini");
   assert.equal(res.data.direct_answer, "gemini-ok");
   assert.equal(res.usage.total_tokens, 310);
-  assert.ok(captured.url.includes("/models/gemini-3.8-flash:generateContent?key=AIzaSecretTestKey999"));
+  assert.ok(captured.url.includes("/models/gemini-3.8-flash:generateContent"));
+  assert.equal(captured.url.includes("key="), false, "Gemini key must be sent via header, never query string");
+  assert.equal(captured.headers["x-goog-api-key"], "AIzaSecretTestKey999");
   assert.equal(captured.body.systemInstruction.parts[0].text, "System rule.");
   assert.equal(captured.body.contents[1].role, "model");
   assert.equal(captured.body.generationConfig.responseMimeType, "application/json");
 
-  // Ensure API key is never leaked in returned error strings
+  // Ensure Gemini thought-only response never leaks thought JSON as a valid answer
+  const thoughtOnly = await callUniversalLlmJson({
+    keys: emptyKeys({ geminiKey: "AIzaSecretTestKey999" }),
+    messages: [{ role: "user", content: "Only thought" }],
+    fetchImpl: async () =>
+      jsonResponse({
+        modelVersion: "gemini-3.8-flash",
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              parts: [{ thought: true, text: '{"status":"answered","direct_answer":"leaked-thought"}' }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.equal(thoughtOnly.ok, false);
+
+  // Ensure API key is redacted BEFORE truncation even when straddling char 180
+  const padding = "x".repeat(170);
   const errRes = await callUniversalLlmJson({
     keys: emptyKeys({ geminiKey: "AIzaSecretTestKey999" }),
     messages: [{ role: "user", content: "Test error" }],
-    fetchImpl: async () => new Response("Bad key AIzaSecretTestKey999 rejected", { status: 403 }),
+    fetchImpl: async () => new Response(`${padding}AIzaSecretTestKey999 rejected`, { status: 403 }),
   });
   assert.equal(errRes.ok, false);
-  assert.ok(!errRes.error.includes("AIzaSecretTestKey999"));
+  assert.equal(errRes.error.includes("AIzaSecret"), false);
+  assert.equal(errRes.error.includes("AIzaSecretTestKey999"), false);
 });
 
 test("callUniversalLlmJson supports Ollama/custom servers and retries HTTP 400 dropping unsupported params", async () => {
@@ -1157,4 +1180,107 @@ test("Decision models honor pinning aliases (SubQ, Liquid, Jev), custom LS_DECIS
     if (prevOr !== undefined) process.env.OPENROUTER_API_KEY = prevOr;
     if (prevPar !== undefined) process.env.PARALLEL_API_KEY = prevPar;
   }
+});
+
+test("Hardening regressions: cross-endpoint LLM credential isolation, ember 400 retry, Decision 500 fallback, and SearXNG /search dedup", async () => {
+  // 1. Custom FALCONET_LLM_BASE_URL must NEVER receive provider keys from other vendors
+  const leakedChecks = [
+    { llmProvider: "custom", llmBaseUrl: "https://proxy.example.org/v1", openaiKey: "sk-oai-SECRET", openrouterKey: "sk-or-SECRET", anthropicKey: "sk-ant-SECRET", geminiKey: "AIza-SECRET" },
+    { llmProvider: "openrouter", llmBaseUrl: "https://evil.example.org/api/v1", openrouterKey: "sk-or-SECRET" },
+    { llmProvider: "openai", llmBaseUrl: "https://evil.example.org/v1", openaiKey: "sk-oai-SECRET" },
+    { llmProvider: "anthropic", llmBaseUrl: "https://evil.example.org/v1", anthropicKey: "sk-ant-SECRET" },
+    { llmProvider: "gemini", llmBaseUrl: "https://evil.example.org/v1beta", geminiKey: "AIza-SECRET" },
+  ];
+  for (const cfg of leakedChecks) {
+    const resolved = resolveLlmBackend(emptyKeys(cfg));
+    assert.ok(
+      resolved === null || resolved.apiKey === "",
+      `${cfg.llmProvider} on non-canonical baseUrl must never receive vendor API key`
+    );
+  }
+
+  // Dedicated FALCONET_LLM_API_KEY IS forwarded to custom endpoints
+  const customWithKey = resolveLlmBackend(
+    emptyKeys({
+      llmProvider: "custom",
+      llmBaseUrl: "https://proxy.example.org/v1",
+      llmApiKey: "sk-custom-only",
+      openaiKey: "sk-oai-DO-NOT-SEND",
+    })
+  );
+  assert.equal(customWithKey.apiKey, "sk-custom-only");
+
+  // 2. callEmberJson strips unsupported reasoning param on 400 retry and handles array content parts
+  const emberBodies = [];
+  const emberRes = await callEmberJson({
+    apiKey: "sk-or-ember-secret",
+    messages: [{ role: "user", content: "Return json" }],
+    reasoningEffort: "low",
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      emberBodies.push(body);
+      if (emberBodies.length === 1) {
+        return new Response('{"error":"unsupported reasoning for key sk-or-ember-secret"}', { status: 400 });
+      }
+      return jsonResponse({
+        model: "meta/muse-ember-1.1",
+        choices: [
+          {
+            message: {
+              content: [{ type: "text", text: '{"status":"answered","direct_answer":"array-ok"}' }],
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+      });
+    },
+  });
+  assert.equal(emberRes.ok, true);
+  assert.equal(emberRes.data.direct_answer, "array-ok");
+  assert.equal(emberBodies.length, 2);
+  assert.deepEqual(emberBodies[0].reasoning, { effort: "low" });
+  assert.equal("reasoning" in emberBodies[1], false, "retry after 400 must strip reasoning field");
+
+  // 3. Decision API HTTP 500 falls back cleanly to heuristic router and BM25 filter
+  const routeFallback = await routeQueryWithDecisions({
+    question: "What was Apple FY2025 total revenue in its Form 10-K SEC filing?",
+    todayIso: "2026-12-24",
+    apiKey: "sk-or-500-test",
+    fetchImpl: async () => new Response("Internal Server Error sk-or-500-test", { status: 500 }),
+  });
+  assert.equal(routeFallback.ok, true);
+  assert.equal(routeFallback.fallback, true);
+  assert.ok(routeFallback.lanes.includes("sec_edgar"));
+
+  const filterFallback = await filterEvidenceWithDecisions({
+    question: "Apple FY2025 10-K revenue",
+    todayIso: "2026-12-24",
+    apiKey: "sk-or-500-test",
+    candidates: [
+      { url: "https://www.sec.gov/edgar/aapl", title: "SEC EDGAR Apple 10-K", text: "Apple FY2025 net sales revenue $416.16B", origin: "structured", authority: 4.5 },
+      { url: "https://blog.example.org/a", title: "Cat photos", text: "Kittens sleeping", authority: 1.0 },
+      { url: "https://blog.example.org/b", title: "Pasta", text: "Boil noodles", authority: 1.0 },
+      { url: "https://blog.example.org/c", title: "Weather", text: "Rainy weekend", authority: 1.0 },
+      { url: "https://investor.apple.com/2025", title: "Apple FY2025 Results", text: "FY2025 total revenue $416.16 billion", authority: 3.0 },
+    ],
+    fetchImpl: async () => new Response("Service Unavailable", { status: 503 }),
+  });
+  assert.equal(filterFallback.ok, true);
+  assert.equal(filterFallback.fallback, true);
+  assert.ok(filterFallback.kept.some((x) => x.url === "https://www.sec.gov/edgar/aapl"));
+
+  // 4. SearXNG baseUrl already ending in /search does not duplicate /search/search
+  let searxUrlSeen = "";
+  const sx = await searxngSearch({
+    query: "SQLite WAL",
+    baseUrl: "http://127.0.0.1:8080/search",
+    fetchImpl: async (url) => {
+      searxUrlSeen = String(url);
+      return jsonResponse({ results: [] });
+    },
+  });
+  assert.equal(sx.ok, true);
+  assert.equal(searxUrlSeen.includes("/search/search"), false);
+  assert.ok(searxUrlSeen.startsWith("http://127.0.0.1:8080/search?"));
 });

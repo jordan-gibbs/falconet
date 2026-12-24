@@ -5,6 +5,8 @@
  * Compatible with Node >= 20 and Cloudflare Workers (zero npm deps).
  */
 
+import { redactSecrets } from "./utils.mjs";
+
 // Measured full-session Claude Opus 5.5 benchmarks on naive-hard20:
 //   - Baseline web_10:             22,449 total agent tokens ($0.1072/q)
 //   - Integrated Opus + Falconet:  13,228 total agent tokens ($0.0803/q; ~800 payload + ~12,428 caller overhead)
@@ -12,6 +14,29 @@
 export const DEFAULT_BASELINE_TOKENS_PER_QUERY = 22449;
 export const DEFAULT_CALLER_OVERHEAD_TOKENS_PER_QUERY = 12428;
 export const DEFAULT_BASELINE_USD_PER_QUERY = 0.1072;
+
+const MAX_TRACKED_ADAPTERS = 100;
+
+function normalizeBreakerError(reason) {
+  const raw = String(reason || "").trim();
+  if (!raw) return "";
+  let clean = redactSecrets(raw)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{4,}/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:sk|pk|rk|ghp|gho|AIza|tvly|bsa|exa|lkp|pplx|srp|par)[_-]?[A-Za-z0-9._-]{8,}\b/g, "[REDACTED]")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const httpMatch = clean.match(/\bHTTP[\s_-]*(\d{3})\b/i);
+  if (httpMatch) {
+    return `HTTP ${httpMatch[1]}`;
+  }
+  if (/^(?:\{|<\s*[a-z!]|\[(?!REDACTED\]))/i.test(clean)) {
+    return "upstream_error";
+  }
+  clean = clean.replace(/\s*(?:\{[\s\S]*|<\s*[a-z!][\s\S]*|\[(?!REDACTED\])[\s\S]*)$/i, "").trim();
+  if (!clean) return "upstream_error";
+  return clean.slice(0, 120);
+}
 
 /**
  * Per-provider circuit breaker:
@@ -65,7 +90,7 @@ export class CircuitBreaker {
     if (!entry) return;
     entry.failures += 1;
     entry.lastFailureAt = nowMs;
-    if (reason) entry.lastError = String(reason).slice(0, 200);
+    if (reason) entry.lastError = normalizeBreakerError(reason);
     if (entry.failures >= this.failureThreshold) {
       entry.openUntil = nowMs + this.cooldownMs;
       entry.trips += 1;
@@ -82,7 +107,7 @@ export class CircuitBreaker {
         failures: entry.failures,
         trips: entry.trips,
         cooldown_remaining_ms: isOpen ? entry.openUntil - nowMs : 0,
-        last_error: entry.lastError || "",
+        last_error: normalizeBreakerError(entry.lastError),
       };
     }
     return out;
@@ -194,7 +219,11 @@ export class SessionMetrics {
       const slug = String(rawSlug || "").trim();
       if (!slug || seen.has(slug)) continue;
       seen.add(slug);
-      this.byAdapter.set(slug, (this.byAdapter.get(slug) || 0) + 1);
+      if (this.byAdapter.has(slug)) {
+        this.byAdapter.set(slug, this.byAdapter.get(slug) + 1);
+      } else if (this.byAdapter.size < MAX_TRACKED_ADAPTERS) {
+        this.byAdapter.set(slug, 1);
+      }
     }
 
     return savings;

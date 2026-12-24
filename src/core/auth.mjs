@@ -4,10 +4,13 @@
  * Compatible with Node >= 20 and Cloudflare Workers (zero npm deps).
  * Never logs or exposes raw API keys or secret tokens.
  */
-import { getEnv } from "./env.mjs";
+import { getEnv, isCloudflareWorkerRuntime } from "./env.mjs";
 
 const MAX_QUESTION_CHARS = 2500;
 const MAX_BATCH_QUESTIONS = 5;
+const MAX_RATE_BUCKETS = 10_000;
+const RATE_SWEEP_BATCH = 256;
+const KNOWN_API_KEY_TIERS = new Set(["standard", "pro", "enterprise", "free", "demo"]);
 
 const rateBuckets = new Map();
 let rateCheckCount = 0;
@@ -21,17 +24,16 @@ function readHeader(request, name) {
   }
 }
 
-function extractClientIp(request) {
-  const cfIp = readHeader(request, "cf-connecting-ip");
-  if (cfIp) return cfIp;
-  const xff = readHeader(request, "x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+function extractClientIp(request, env = null, socketIp = "") {
+  const trustProxy =
+    isCloudflareWorkerRuntime() ||
+    ["1", "true", "yes"].includes(getEnv("FALCONET_TRUST_PROXY", env, "").toLowerCase());
+  if (trustProxy) {
+    const cfIp = readHeader(request, "cf-connecting-ip");
+    if (cfIp) return cfIp;
   }
-  const realIp = readHeader(request, "x-real-ip");
-  if (realIp) return realIp;
-  return "local";
+  const cleanSocket = String(socketIp || "").trim();
+  return cleanSocket || "local";
 }
 
 function extractBearerOrApiKey(request) {
@@ -56,19 +58,26 @@ function timingSafeStringEqual(a, b) {
   return diff === 0 && sa.length > 0;
 }
 
-async function hashPrefix(raw, prefix = "key_") {
+async function sha256Hex(raw) {
   const s = String(raw || "");
-  if (!s) return `${prefix}anon`;
+  if (!s) return "";
   try {
     if (typeof crypto !== "undefined" && crypto.subtle && typeof TextEncoder !== "undefined") {
       const bytes = new TextEncoder().encode(s);
       const digest = await crypto.subtle.digest("SHA-256", bytes);
-      const hex = Array.from(new Uint8Array(digest).slice(0, 6))
+      return Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, "0"))
         .join("");
-      return `${prefix}${hex}`;
     }
   } catch {}
+  return "";
+}
+
+async function hashPrefix(raw, prefix = "key_") {
+  const s = String(raw || "");
+  if (!s) return `${prefix}anon`;
+  const hex = await sha256Hex(s);
+  if (hex) return `${prefix}${hex.slice(0, 12)}`;
   // Lightweight FNV-1a fallback if subtle crypto is unavailable
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -86,7 +95,7 @@ function parseConfiguredKeys(rawKeys) {
     const colonIdx = item.lastIndexOf(":");
     if (colonIdx > 0) {
       const maybeTier = item.slice(colonIdx + 1).trim().toLowerCase();
-      if (/^[a-z0-9_-]{2,24}$/.test(maybeTier)) {
+      if (KNOWN_API_KEY_TIERS.has(maybeTier)) {
         const tok = item.slice(0, colonIdx).trim();
         if (tok) {
           entries.push({ token: tok, tier: maybeTier });
@@ -105,7 +114,7 @@ function parseConfiguredKeys(rawKeys) {
  * Returns:
  *   { ok, keyId, tier, isDemo, byokKeys, status?, error? }
  */
-export async function authenticateRequest(request, env = null) {
+export async function authenticateRequest(request, env = null, { socketIp = "" } = {}) {
   const byokKeys = {
     openrouterKey: readHeader(request, "x-openrouter-key"),
     parallelKey: readHeader(request, "x-parallel-key"),
@@ -117,44 +126,58 @@ export async function authenticateRequest(request, env = null) {
   const hasConfiguredKeys = configuredKeys.length > 0;
   const allowDemoRaw = getEnv("FALCONET_ALLOW_DEMO", env, "1").toLowerCase();
   const allowDemo = allowDemoRaw !== "0" && allowDemoRaw !== "false";
+  const allowPublicByok = ["1", "true", "yes"].includes(
+    getEnv("FALCONET_ALLOW_PUBLIC_BYOK", env, "").toLowerCase()
+  );
 
-  // 1. Validate against configured FALCONET_API_KEYS env var
+  const keysKv = env && typeof env === "object" ? (env.FALCONET_KEYS || env.LS_KEYS) : null;
+  const hasKvAuth = Boolean(keysKv && typeof keysKv.get === "function");
+  const hasServerAuth = hasConfiguredKeys || hasKvAuth;
+
+  // 1. Validate against configured FALCONET_API_KEYS env var (constant-time full scan, no early exit)
   if (token && hasConfiguredKeys) {
+    let matchedEntry = null;
     for (const entry of configuredKeys) {
-      if (timingSafeStringEqual(token, entry.token)) {
-        return {
-          ok: true,
-          keyId: await hashPrefix(token, "key_"),
-          tier: entry.tier,
-          isDemo: false,
-          byokKeys,
-        };
+      const matched = timingSafeStringEqual(token, entry.token);
+      if (matched && !matchedEntry) {
+        matchedEntry = entry;
       }
+    }
+    if (matchedEntry) {
+      return {
+        ok: true,
+        keyId: await hashPrefix(token, "key_"),
+        tier: matchedEntry.tier,
+        isDemo: false,
+        byokKeys,
+      };
     }
   }
 
-  // 2. Validate against optional Cloudflare KV FALCONET_KEYS (or legacy LS_KEYS) binding
-  const keysKv = env && typeof env === "object" ? (env.FALCONET_KEYS || env.LS_KEYS) : null;
-  if (token && keysKv && typeof keysKv.get === "function") {
+  // 2. Validate against optional Cloudflare KV FALCONET_KEYS (or legacy LS_KEYS) using SHA-256 hashed lookup key
+  if (token && hasKvAuth) {
     try {
-      const kvRec = await keysKv.get(`key:${token}`, "json");
-      if (kvRec && typeof kvRec === "object" && kvRec.revoked !== true && kvRec.active !== false) {
-        const tier = String(kvRec.tier || "standard").trim().toLowerCase() || "standard";
-        const keyId = kvRec.keyId ? String(kvRec.keyId) : await hashPrefix(token, "kv_");
-        return {
-          ok: true,
-          keyId,
-          tier,
-          isDemo: false,
-          byokKeys,
-        };
+      const tokenHash = await sha256Hex(token);
+      if (tokenHash) {
+        const kvRec = await keysKv.get(`key:sha256:${tokenHash}`, "json");
+        if (kvRec && typeof kvRec === "object" && kvRec.revoked !== true && kvRec.active !== false) {
+          const tier = String(kvRec.tier || "standard").trim().toLowerCase() || "standard";
+          const keyId = kvRec.keyId ? String(kvRec.keyId) : await hashPrefix(token, "kv_");
+          return {
+            ok: true,
+            keyId,
+            tier,
+            isDemo: false,
+            byokKeys,
+          };
+        }
       }
     } catch {}
   }
 
-  // 3. Full BYOK access (caller provides own OpenRouter + search provider key)
+  // 3. Full BYOK access (disabled when server auth is configured unless FALCONET_ALLOW_PUBLIC_BYOK=1)
   const hasFullByok = Boolean(byokKeys.openrouterKey && (byokKeys.parallelKey || byokKeys.keenableKey));
-  if (hasFullByok) {
+  if (hasFullByok && (!hasServerAuth || allowPublicByok)) {
     return {
       ok: true,
       keyId: await hashPrefix(byokKeys.openrouterKey, "byok_"),
@@ -164,9 +187,9 @@ export async function authenticateRequest(request, env = null) {
     };
   }
 
-  // 4. Demo / local access when no LS_API_KEYS are configured and demo mode is allowed
-  if (!hasConfiguredKeys && allowDemo) {
-    const clientIp = extractClientIp(request);
+  // 4. Demo / local access when no server auth keys or KV bindings are configured and demo mode is allowed
+  if (!hasServerAuth && allowDemo) {
+    const clientIp = extractClientIp(request, env, socketIp);
     return {
       ok: true,
       keyId: `demo:${clientIp}`,
@@ -190,7 +213,7 @@ export async function authenticateRequest(request, env = null) {
 
 /**
  * In-memory sliding-window rate limiter (safe on both Node and Cloudflare Workers).
- * Periodically prunes expired buckets to bound memory usage.
+ * Bounds memory at MAX_RATE_BUCKETS entries with O(1) LRU eviction and bounded periodic cleanup.
  */
 export function checkRateLimit(keyId, { limitPerMin = 30, windowMs = 60_000, nowMs = Date.now() } = {}) {
   const bucketKey = String(keyId || "anon");
@@ -199,8 +222,11 @@ export function checkRateLimit(keyId, { limitPerMin = 30, windowMs = 60_000, now
   const cutoff = nowMs - win;
 
   rateCheckCount++;
-  if (rateCheckCount % 128 === 0 || rateBuckets.size > 1000) {
+  if (rateCheckCount % 128 === 0) {
+    let scanned = 0;
     for (const [k, timestamps] of rateBuckets.entries()) {
+      if (scanned >= RATE_SWEEP_BATCH) break;
+      scanned++;
       const last = timestamps[timestamps.length - 1] || 0;
       if (last <= cutoff) rateBuckets.delete(k);
     }
@@ -208,6 +234,16 @@ export function checkRateLimit(keyId, { limitPerMin = 30, windowMs = 60_000, now
 
   const prev = rateBuckets.get(bucketKey) || [];
   const active = prev.filter((ts) => ts > cutoff);
+
+  if (rateBuckets.has(bucketKey)) {
+    rateBuckets.delete(bucketKey);
+  } else {
+    while (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
+    }
+  }
 
   if (active.length >= limit) {
     rateBuckets.set(bucketKey, active);

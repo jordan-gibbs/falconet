@@ -6,7 +6,43 @@
 
 export const APP_SLUG = "falconet";
 
+const ALLOWED_DOTENV_KEYS = new Set([
+  "OPENROUTER_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "OLLAMA_HOST",
+  "OLLAMA_API_KEY",
+  "PARALLEL_API_KEY",
+  "KEENABLE_API_KEY",
+  "EXA_API_KEY",
+  "TAVILY_API_KEY",
+  "BRAVE_API_KEY",
+  "LINKUP_API_KEY",
+  "PERPLEXITY_API_KEY",
+  "SERPER_API_KEY",
+  "SEARXNG_URL",
+  "GITHUB_TOKEN",
+  "COURTLISTENER_API_TOKEN",
+  "STACKEXCHANGE_KEY",
+  "CONTACT_EMAIL",
+  "TRUEGROUND_CARTRIDGES_DIR",
+  "TRUEGROUND_L1_BASE_URL",
+]);
+
 let nodeEnvLoaded = false;
+
+export function isCloudflareWorkerRuntime() {
+  return Boolean(typeof globalThis !== "undefined" && globalThis.navigator?.userAgent === "Cloudflare-Workers");
+}
+
+function isAllowedDotEnvKey(key) {
+  if (typeof key !== "string" || !key) return false;
+  if (!/^[A-Z][A-Z0-9_]*$/.test(key)) return false;
+  if (key.startsWith("FALCONET_") || key.startsWith("LS_")) return true;
+  return ALLOWED_DOTENV_KEYS.has(key);
+}
 
 function joinForPlatform(platform, ...parts) {
   const isWin = platform === "win32";
@@ -85,6 +121,9 @@ export function getGlobalEnvPath(opts = {}) {
 }
 
 export async function loadNodeEnv(extraPaths = [], { forceReload = false } = {}) {
+  if (isCloudflareWorkerRuntime()) {
+    return [];
+  }
   if ((nodeEnvLoaded && !forceReload) || typeof process === "undefined" || !process.versions?.node) {
     return [];
   }
@@ -99,35 +138,50 @@ export async function loadNodeEnv(extraPaths = [], { forceReload = false } = {})
     const packageRoot = path.resolve(here, "../..");
     const homeDir = os.homedir();
 
-    let cwdEnvPath = "";
+    let cwdPath = "";
     try {
-      cwdEnvPath = path.join(process.cwd(), ".env");
+      cwdPath = path.resolve(process.cwd());
     } catch {
-      cwdEnvPath = "";
+      cwdPath = "";
+    }
+
+    const normPath = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+    let cwdMatchesPackageRoot = false;
+    if (cwdPath) {
+      if (normPath(cwdPath) === normPath(packageRoot)) {
+        cwdMatchesPackageRoot = true;
+      } else {
+        try {
+          if (normPath(fs.realpathSync(cwdPath)) === normPath(fs.realpathSync(packageRoot))) {
+            cwdMatchesPackageRoot = true;
+          }
+        } catch {
+          // Ignore realpath failures on virtual or missing paths
+        }
+      }
     }
 
     const extras = Array.isArray(extraPaths) ? extraPaths : extraPaths ? [extraPaths] : [];
-    const candidates = [
+    const trustedCandidates = [
       ...extras,
-      cwdEnvPath,
       getGlobalEnvPath({ homeDir }),
       homeDir ? path.join(homeDir, `.${APP_SLUG}`, ".env") : "",
       path.join(packageRoot, ".env"),
     ];
 
     const seen = new Set();
-    for (const filePath of candidates) {
-      if (!filePath || typeof filePath !== "string") continue;
+    const loadOneFile = (filePath) => {
+      if (!filePath || typeof filePath !== "string") return;
       const resolved = path.resolve(filePath);
       const dedupKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-      if (seen.has(dedupKey)) continue;
+      if (seen.has(dedupKey)) return;
       seen.add(dedupKey);
-      if (!fs.existsSync(resolved)) continue;
+      if (!fs.existsSync(resolved)) return;
       let raw = "";
       try {
         raw = fs.readFileSync(resolved, "utf8");
       } catch {
-        continue;
+        return;
       }
       loaded.push(resolved);
       for (const line of raw.replace(/^\uFEFF/, "").split(/\r?\n/)) {
@@ -136,17 +190,29 @@ export async function loadNodeEnv(extraPaths = [], { forceReload = false } = {})
         const eq = trimmed.indexOf("=");
         if (eq <= 0) continue;
         const key = trimmed.slice(0, eq).replace(/^export\s+/, "").trim();
+        if (!isAllowedDotEnvKey(key)) continue;
         let val = trimmed.slice(eq + 1).trim();
         if (
           val.length >= 2 &&
           ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
         ) {
           val = val.slice(1, -1);
+        } else if (!val.startsWith('"') && !val.startsWith("'")) {
+          if (val.startsWith("#")) val = "";
+          else val = val.replace(/\s+#.*$/, "").trim();
         }
-        if (key && !(key in process.env) && val !== "") {
+        if (key && !Object.prototype.hasOwnProperty.call(process.env, key) && val !== "") {
           process.env[key] = val;
         }
       }
+    };
+
+    for (const filePath of trustedCandidates) {
+      loadOneFile(filePath);
+    }
+
+    if (cwdPath && (cwdMatchesPackageRoot || process.env.FALCONET_LOAD_CWD_ENV === "1")) {
+      loadOneFile(path.join(cwdPath, ".env"));
     }
   } catch {
     // Non-Node runtimes (Cloudflare Workers) silently skip filesystem reads
@@ -155,8 +221,14 @@ export async function loadNodeEnv(extraPaths = [], { forceReload = false } = {})
 }
 
 function readSingleEnv(name, envObj) {
-  if (envObj && typeof envObj === "object" && envObj[name] !== undefined && envObj[name] !== "") {
-    return String(envObj[name]).trim();
+  if (envObj && typeof envObj === "object") {
+    const val = envObj[name];
+    if (val !== undefined && val !== null && val !== "" && typeof val !== "function") {
+      return String(val).trim();
+    }
+    if (envObj.__strictByok === true) {
+      return null;
+    }
   }
   if (typeof process !== "undefined" && process.env && process.env[name]) {
     return String(process.env[name]).trim();
@@ -190,6 +262,8 @@ export function resolveRuntimeKeys(envObj = null) {
   const decisionMode = ["auto", "decisions", "llm", "heuristic"].includes(rawDecisionMode) ? rawDecisionMode : "auto";
   const explicitDecisionModel = getEnv("FALCONET_DECISION_MODEL", envObj, "");
   const explicitDecisionFastModel = getEnv("FALCONET_DECISION_FAST_MODEL", envObj, "");
+  const falconetLlmBaseUrl = getEnv("FALCONET_LLM_BASE_URL", envObj, "");
+  const openaiBaseUrl = getEnv("OPENAI_BASE_URL", envObj, "");
 
   return {
     openrouterKey: getEnv("OPENROUTER_API_KEY", envObj),
@@ -208,13 +282,16 @@ export function resolveRuntimeKeys(envObj = null) {
 
     // Universal LLM providers
     llmProvider, // auto|openrouter|openai|anthropic|gemini|ollama|custom
-    llmBaseUrl: getEnv("FALCONET_LLM_BASE_URL", envObj, "") || getEnv("OPENAI_BASE_URL", envObj, ""),
+    llmBaseUrl: falconetLlmBaseUrl || openaiBaseUrl,
+    falconetLlmBaseUrl,
+    openaiBaseUrl,
     llmApiKey: getEnv("FALCONET_LLM_API_KEY", envObj, ""),
     llmWire, // chat|responses
     openaiKey: getEnv("OPENAI_API_KEY", envObj),
     anthropicKey: getEnv("ANTHROPIC_API_KEY", envObj),
     geminiKey: getEnv("GEMINI_API_KEY", envObj),
     ollamaHost: getEnv("OLLAMA_HOST", envObj, ""),
+    ollamaApiKey: getEnv("OLLAMA_API_KEY", envObj, ""),
 
     // Decision model endpoints & routing (OpenRouter /api/v1/decisions, direct SubQ/Liquid/Jev URL, LLM mode, or <1ms heuristic)
     decisionsUrl: getEnv("FALCONET_DECISIONS_URL", envObj, ""),
@@ -229,6 +306,11 @@ export function resolveRuntimeKeys(envObj = null) {
     sourcesFile: getEnv("FALCONET_SOURCES_FILE", envObj, ""),
     customSources: getEnv("FALCONET_CUSTOM_SOURCES", envObj, ""),
     contactEmail: getEnv("CONTACT_EMAIL", envObj, "hello@falconet.dev"),
+
+    // Security & trust policy flags
+    trustWorkspaceSources: ["1", "true", "yes"].includes(getEnv("FALCONET_TRUST_WORKSPACE_SOURCES", envObj, "").toLowerCase()),
+    allowPrivateSources: ["1", "true", "yes"].includes(getEnv("FALCONET_ALLOW_PRIVATE_SOURCES", envObj, "").toLowerCase()),
+    allowPublicByok: ["1", "true", "yes"].includes(getEnv("FALCONET_ALLOW_PUBLIC_BYOK", envObj, "").toLowerCase()),
 
     // Model & routing configuration
     pilotModel: explicitPilotModel || "meta/muse-ember-1.1",

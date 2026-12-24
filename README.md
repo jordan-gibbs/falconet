@@ -137,7 +137,7 @@ All 22 adapters below require **zero API keys** (plus optional `COURTLISTENER_AP
 ### Bring Your Own Data Sources (Local Docs & Custom HTTP APIs)
 
 1. **Local Markdown / Docs Folder (`FALCONET_LOCAL_DOCS_DIR`):** Point at any local docs folder, runbooks directory, or Obsidian vault (multiple dirs separated by `;` on Windows or `:` on macOS/Linux) for section-level in-memory BM25 search alongside live web retrieval (Node >= 20; cleanly skipped on Workers).
-2. **Declarative Custom HTTP/JSON APIs (`falconet.sources.json` or `FALCONET_CUSTOM_SOURCES`):** Wire any REST/JSON search endpoint (FRED, USPTO, internal company wiki, custom microservice) with zero code edits. Auth placeholders (`${ENV_VAR}`) resolve strictly from environment variables and are never logged; private/localhost hosts are blocked by default unless explicitly opted in with `"allowPrivateHost": true`:
+2. **Declarative Custom HTTP/JSON APIs (`~/.config/falconet/sources.json`, `FALCONET_SOURCES_FILE`, or `FALCONET_CUSTOM_SOURCES`):** Wire any REST/JSON search endpoint (FRED, USPTO, internal company wiki, custom microservice) with zero code edits. Supports `{{query}}` and stopword-stripped `{{keywords}}` templates. Workspace `./falconet.sources.json` is ignored unless `FALCONET_TRUST_WORKSPACE_SOURCES=1`; auth placeholders (`${ENV_VAR}`) block core LLM/cloud secrets and are never logged; private/localhost hosts require both `"allowPrivateHost": true` and `FALCONET_ALLOW_PRIVATE_SOURCES=1`:
 
 ```json
 [
@@ -187,7 +187,7 @@ All public benchmark runs block dataset/eval mirror domains (`huggingface.co`, `
 |---|---|---|
 | **Setup** | `npx falconet setup --client claude,codex` | `npx wrangler deploy` + `npx falconet setup --http <url>` |
 | **Transport** | Local stdio (`newline` + LSP `Content-Length`) or `serve --port 8790` | Edge Streamable HTTP (`POST/GET/DELETE /mcp`, `/v1/ask`, `/v1/search`, `/v1/stats`, `/health`) |
-| **API Keys** | Loaded from `process.env` > `./.env` > OS global `.env` | Worker secrets (`wrangler secret put`) or per-request BYOK headers (`X-OpenRouter-Key`, `X-Parallel-Key`, `X-Keenable-Key`) |
+| **API Keys** | Loaded from `process.env` > OS global `.env` (workspace `./.env` via `FALCONET_LOAD_CWD_ENV=1`) | Worker secrets (`wrangler secret put`) or isolated per-request BYOK headers (`FALCONET_ALLOW_PUBLIC_BYOK=1`) |
 | **Caching** | Warm in-process LRU + TTL cache | Isolate RAM + optional Cloudflare KV (`FALCONET_CACHE`) write-through |
 | **Auth & Telemetry** | Local single-user | Bearer key tiers (`FALCONET_API_KEYS` / KV `FALCONET_KEYS`), per-key rate limits, Analytics Engine (`FALCONET_ANALYTICS`) |
 | **Best For** | Individual developers, local Ollama/SearXNG, zero infra | Shared team endpoints, cloud agents, remote MCP clients |

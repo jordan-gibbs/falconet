@@ -4,7 +4,7 @@
  * - Independent web index with extra_snippets enabled (~$0.003/req).
  * - Pure Web-standard ESM (zero Node deps; Node >= 20 and Cloudflare Workers compatible).
  */
-import { clipMultiline, isJunkUrl, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
+import { clipMultiline, isJunkUrl, redactSecrets, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
 
 export const BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
 export const BRAVE_UNIT_USD = 0.003;
@@ -106,7 +106,7 @@ export async function braveSearch({
         results: [],
         elapsed_ms: Math.round(performance.now() - t0),
         cost_usd: 0,
-        error: `HTTP ${resp.status}: ${txt.slice(0, 160)}`,
+        error: redactSecrets(`HTTP ${resp.status}: ${txt.slice(0, 160)}`, [cleanKey]),
       };
     }
     const data = await resp.json();
@@ -150,7 +150,7 @@ export async function braveSearch({
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
       cost_usd: 0,
-      error: err?.name === "AbortError" ? "timeout" : String(err?.message || err),
+      error: err?.name === "AbortError" ? "timeout" : redactSecrets(err?.message || err, [cleanKey]),
     };
   } finally {
     clearTimeout(timer);

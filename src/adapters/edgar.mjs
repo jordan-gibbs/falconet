@@ -6,7 +6,7 @@
  *   2. `https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json` (verified GAAP financial series)
  *   3. `https://efts.sec.gov/LATEST/search-index` (full-text 10-K / 10-Q / 8-K / Form D search)
  */
-import { clipText, fetchWithTimeout, scoreSourceAuthority } from "../core/utils.mjs";
+import { clipText, fetchWithTimeout, sanitizePublicUrl, scoreSourceAuthority } from "../core/utils.mjs";
 
 let tickersCache = null;
 let tickersPromise = null;
@@ -126,6 +126,16 @@ function formatMoney(val, isEps = false) {
   return `$${n.toLocaleString("en-US")}`;
 }
 
+function deriveFiscalYearLabel(entry) {
+  const endYear = String(entry?.end || "").match(/^(\d{4})/)?.[1] || "";
+  const fyStr = entry?.fy !== undefined && entry?.fy !== null && String(entry.fy).trim() !== "" ? String(entry.fy).trim() : "";
+  const frameMatch = String(entry?.frame || "").match(/^(?:CY|FY)(\d{4})/i);
+  if (endYear && fyStr && endYear === fyStr) return `FY${endYear}`;
+  if (frameMatch) return `FY${frameMatch[1]}`;
+  if (endYear) return `FY${endYear}`;
+  return fyStr ? `FY${fyStr}` : "";
+}
+
 function extractRecentFacts(companyFacts) {
   const usGaap = companyFacts?.facts?.["us-gaap"] || companyFacts?.facts?.["ifrs-full"] || {};
   const lines = [];
@@ -146,7 +156,8 @@ function extractRecentFacts(companyFacts) {
     }
     if (!entries.length) continue;
 
-    // Keep official 10-K / 20-F annual and recent 10-Q filings; deduplicate by (fy, fp, end)
+    // Keep official 10-K / 20-F annual filings; prefer rows whose `end` year matches `fy`
+    // so comparative prior-year rows inside newer 10-Ks are never mislabeled with the newer `fy`.
     const annual = entries
       .filter((e) => /^(10-K|20-F|40-F)$/i.test(String(e.form || "")) && e.val !== undefined)
       .filter((e) => {
@@ -154,7 +165,14 @@ function extractRecentFacts(companyFacts) {
         const days = (Date.parse(e.end) - Date.parse(e.start)) / 86_400_000;
         return days >= 300; // full fiscal year duration (avoid quarterly slices inside 10-K)
       })
-      .sort((a, b) => String(b.end || "").localeCompare(String(a.end || "")) || String(b.filed || "").localeCompare(String(a.filed || "")));
+      .sort((a, b) => {
+        const endCmp = String(b.end || "").localeCompare(String(a.end || ""));
+        if (endCmp !== 0) return endCmp;
+        const aMatchesFy = String(a.end || "").slice(0, 4) === String(a.fy || "") ? 1 : 0;
+        const bMatchesFy = String(b.end || "").slice(0, 4) === String(b.fy || "") ? 1 : 0;
+        if (bMatchesFy !== aMatchesFy) return bMatchesFy - aMatchesFy;
+        return String(b.filed || "").localeCompare(String(a.filed || ""));
+      });
 
     const dedupAnnual = [];
     const seenEnd = new Set();
@@ -170,7 +188,7 @@ function extractRecentFacts(companyFacts) {
       const isEps = metric.unit === "USD/shares";
       const parts = dedupAnnual.map((e) => {
         if (String(e.filed || "") > latestFiled) latestFiled = String(e.filed || "");
-        const fyLabel = e.fy ? `FY${e.fy}` : String(e.end || "").slice(0, 4);
+        const fyLabel = deriveFiscalYearLabel(e);
         return `${fyLabel} (ended ${e.end}, ${e.form} filed ${e.filed}): ${formatMoney(e.val, isEps)}`;
       });
       lines.push(`${metric.label}: ${parts.join(" | ")}`);
@@ -239,17 +257,18 @@ export async function searchEdgar({ query, contactEmail = "", timeoutMs = 4500, 
           const cikNum = String(cikRaw || "").replace(/^0+/, "");
           const adsh = String(s.adsh || h?._id?.split(":")[0] || "");
           const file = String(h?._id?.split(":")[1] || "");
-          const filingUrl =
+          const rawFilingUrl =
             cikNum && adsh && file
-              ? `https://www.sec.gov/Archives/edgar/data/${cikNum}/${adsh.replace(/-/g, "")}/${file}`
+              ? `https://www.sec.gov/Archives/edgar/data/${encodeURIComponent(cikNum)}/${encodeURIComponent(adsh.replace(/-/g, ""))}/${encodeURIComponent(file)}`
               : cikNum
-                ? `https://www.sec.gov/edgar/browse/?CIK=${String(cikNum).padStart(10, "0")}`
+                ? `https://www.sec.gov/edgar/browse/?CIK=${encodeURIComponent(String(cikNum).padStart(10, "0"))}`
                 : "";
-          if (!filingUrl) continue;
+          const safeFiling = sanitizePublicUrl(rawFilingUrl);
+          if (!safeFiling.ok) continue;
           const filer = Array.isArray(s.display_names) ? s.display_names[0] : s.entity || "";
           results.push({
-            url: filingUrl,
-            host: "sec.gov",
+            url: safeFiling.url,
+            host: safeFiling.host || "sec.gov",
             title: `SEC Form ${s.form || ""} - ${filer || "Filing"} (${s.file_date || ""})`,
             published_at: String(s.file_date || "").slice(0, 10),
             text: clipText(
@@ -258,7 +277,7 @@ export async function searchEdgar({ query, contactEmail = "", timeoutMs = 4500, 
             ),
             origin: "structured",
             provider: "edgar",
-            authority: scoreSourceAuthority({ url: filingUrl, origin: "structured" }),
+            authority: scoreSourceAuthority({ url: safeFiling.url, origin: "structured" }),
           });
         }
       })()

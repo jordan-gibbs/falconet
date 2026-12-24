@@ -10,7 +10,7 @@
  *   - Ollama local (`/v1/chat/completions`)
  *   - Any custom OpenAI-compatible server (vLLM, LiteLLM, Groq, Cerebras, Fireworks, Together, DeepSeek, xAI)
  */
-import { parseJsonObject } from "./utils.mjs";
+import { parseJsonObject, redactSecrets } from "./utils.mjs";
 
 export const LLM_PROVIDER_CATALOG = [
   {
@@ -29,7 +29,7 @@ export const LLM_PROVIDER_CATALOG = [
     envVars: ["OPENAI_API_KEY"],
     defaultBaseUrl: "https://api.openai.com/v1",
     defaultModel: "gpt-5.4-mini",
-    notes: "Supports Chat Completions (default) and Responses API (LS_LLM_WIRE=responses)",
+    notes: "Supports Chat Completions (default) and Responses API (FALCONET_LLM_WIRE=responses)",
   },
   {
     id: "anthropic",
@@ -53,7 +53,7 @@ export const LLM_PROVIDER_CATALOG = [
     id: "ollama",
     label: "Ollama (Local)",
     wire: "chat",
-    envVars: ["OLLAMA_HOST"],
+    envVars: ["OLLAMA_HOST", "OLLAMA_API_KEY"],
     defaultBaseUrl: "http://127.0.0.1:11434/v1",
     defaultModel: "qwen3:8b",
     notes: "Zero-cost local inference via Ollama OpenAI-compatible /v1 endpoint",
@@ -62,7 +62,7 @@ export const LLM_PROVIDER_CATALOG = [
     id: "custom",
     label: "Custom OpenAI-Compatible",
     wire: "chat | responses",
-    envVars: ["LS_LLM_BASE_URL", "OPENAI_BASE_URL", "LS_LLM_API_KEY"],
+    envVars: ["FALCONET_LLM_BASE_URL", "OPENAI_BASE_URL", "FALCONET_LLM_API_KEY"],
     defaultBaseUrl: "",
     defaultModel: "gpt-5.4-mini",
     notes: "Works with vLLM, LiteLLM, Groq, Cerebras, Fireworks, Together, DeepSeek, xAI",
@@ -141,8 +141,67 @@ const PROVIDER_DEFAULTS = {
   },
 };
 
+const CANONICAL_PROVIDER_ORIGINS = {
+  openrouter: "https://openrouter.ai",
+  openai: "https://api.openai.com",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+};
+
 function trimTrailingSlash(url) {
   return String(url || "").trim().replace(/\/+$/, "");
+}
+
+function getUrlOrigin(rawUrl) {
+  try {
+    return new URL(String(rawUrl || "").trim()).origin;
+  } catch {
+    return "";
+  }
+}
+
+function isCanonicalProviderOrigin(provider, baseUrl) {
+  const expected = CANONICAL_PROVIDER_ORIGINS[provider];
+  if (!expected) return false;
+  return getUrlOrigin(baseUrl) === expected;
+}
+
+function getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl = false } = {}) {
+  if (!keys || typeof keys !== "object") return "";
+  if (allowOpenAiBaseUrl) {
+    return trimTrailingSlash(keys.falconetLlmBaseUrl || keys.openaiBaseUrl || keys.llmBaseUrl || "");
+  }
+  if (typeof keys.falconetLlmBaseUrl === "string") {
+    return trimTrailingSlash(keys.falconetLlmBaseUrl);
+  }
+  if (keys.openaiBaseUrl && keys.llmBaseUrl === keys.openaiBaseUrl) {
+    return "";
+  }
+  return trimTrailingSlash(keys.llmBaseUrl || "");
+}
+
+function resolveKeyForEndpoint(provider, baseUrl, keys) {
+  if (!keys || typeof keys !== "object") return "";
+  if (provider === "ollama") {
+    return keys.ollamaApiKey || "ollama";
+  }
+  if (provider === "custom") {
+    return keys.llmApiKey || (isLocalBaseUrl(baseUrl) ? "local" : "");
+  }
+  const isCanonical = isCanonicalProviderOrigin(provider, baseUrl);
+  if (provider === "openrouter") {
+    return isCanonical ? (keys.openrouterKey || keys.llmApiKey || "") : (keys.llmApiKey || "");
+  }
+  if (provider === "openai") {
+    return isCanonical ? (keys.openaiKey || keys.llmApiKey || "") : (keys.llmApiKey || "");
+  }
+  if (provider === "anthropic") {
+    return isCanonical ? (keys.anthropicKey || keys.llmApiKey || "") : (keys.llmApiKey || "");
+  }
+  if (provider === "gemini") {
+    return isCanonical ? (keys.geminiKey || keys.llmApiKey || "") : (keys.llmApiKey || "");
+  }
+  return "";
 }
 
 function normalizeOllamaBaseUrl(rawHost) {
@@ -205,7 +264,7 @@ function resolveDefaultModelForProvider(provider, keys, fallback) {
  *   5. `keys.geminiKey` -> Google Gemini
  *   6. `keys.ollamaHost` -> Ollama local
  *
- * Also honors explicit `LS_LLM_PROVIDER=openrouter|openai|anthropic|gemini|ollama|custom`.
+ * Also honors explicit `FALCONET_LLM_PROVIDER=openrouter|openai|anthropic|gemini|ollama|custom`.
  * Returns `null` when no LLM backend is configured.
  */
 export function resolveLlmBackend(keys = null) {
@@ -215,23 +274,25 @@ export function resolveLlmBackend(keys = null) {
   const openaiWire = requestedWire === "responses" ? "responses" : "chat";
 
   if (pref === "custom") {
-    const baseUrl = trimTrailingSlash(keys.llmBaseUrl);
+    const baseUrl = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: true });
     if (!baseUrl) return null;
     return {
       provider: "custom",
       baseUrl,
-      apiKey: keys.llmApiKey || keys.openaiKey || "local",
+      apiKey: resolveKeyForEndpoint("custom", baseUrl, keys),
       defaultModel: resolveDefaultModelForProvider("custom", keys, "gpt-5.4-mini"),
       wire: requestedWire === "responses" ? "responses" : "chat",
     };
   }
 
   if (pref === "openrouter") {
-    const apiKey = keys.openrouterKey || keys.llmApiKey || "";
+    const customBase = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: false });
+    const baseUrl = customBase || "https://openrouter.ai/api/v1";
+    const apiKey = resolveKeyForEndpoint("openrouter", baseUrl, keys);
     if (!apiKey) return null;
     return {
       provider: "openrouter",
-      baseUrl: trimTrailingSlash(keys.llmBaseUrl || "https://openrouter.ai/api/v1"),
+      baseUrl,
       apiKey,
       defaultModel: resolveDefaultModelForProvider("openrouter", keys, "meta/muse-ember-1.1"),
       wire: "chat",
@@ -239,11 +300,13 @@ export function resolveLlmBackend(keys = null) {
   }
 
   if (pref === "openai") {
-    const apiKey = keys.openaiKey || keys.llmApiKey || "";
+    const customBase = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: true });
+    const baseUrl = customBase || "https://api.openai.com/v1";
+    const apiKey = resolveKeyForEndpoint("openai", baseUrl, keys);
     if (!apiKey) return null;
     return {
       provider: "openai",
-      baseUrl: trimTrailingSlash(keys.llmBaseUrl || "https://api.openai.com/v1"),
+      baseUrl,
       apiKey,
       defaultModel: resolveDefaultModelForProvider("openai", keys, "gpt-5.4-mini"),
       wire: openaiWire,
@@ -251,11 +314,13 @@ export function resolveLlmBackend(keys = null) {
   }
 
   if (pref === "anthropic") {
-    const apiKey = keys.anthropicKey || keys.llmApiKey || "";
+    const customBase = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: false });
+    const baseUrl = customBase || "https://api.anthropic.com/v1";
+    const apiKey = resolveKeyForEndpoint("anthropic", baseUrl, keys);
     if (!apiKey) return null;
     return {
       provider: "anthropic",
-      baseUrl: trimTrailingSlash(keys.llmBaseUrl || "https://api.anthropic.com/v1"),
+      baseUrl,
       apiKey,
       defaultModel: resolveDefaultModelForProvider("anthropic", keys, "claude-haiku-5-5"),
       wire: "anthropic",
@@ -263,11 +328,13 @@ export function resolveLlmBackend(keys = null) {
   }
 
   if (pref === "gemini") {
-    const apiKey = keys.geminiKey || keys.llmApiKey || "";
+    const customBase = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: false });
+    const baseUrl = customBase || "https://generativelanguage.googleapis.com/v1beta";
+    const apiKey = resolveKeyForEndpoint("gemini", baseUrl, keys);
     if (!apiKey) return null;
     return {
       provider: "gemini",
-      baseUrl: trimTrailingSlash(keys.llmBaseUrl || "https://generativelanguage.googleapis.com/v1beta"),
+      baseUrl,
       apiKey,
       defaultModel: resolveDefaultModelForProvider("gemini", keys, "gemini-3.8-flash"),
       wire: "gemini",
@@ -275,21 +342,24 @@ export function resolveLlmBackend(keys = null) {
   }
 
   if (pref === "ollama") {
+    const customBase = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: false });
+    const baseUrl = normalizeOllamaBaseUrl(keys.ollamaHost || customBase || "http://127.0.0.1:11434");
     return {
       provider: "ollama",
-      baseUrl: normalizeOllamaBaseUrl(keys.ollamaHost || keys.llmBaseUrl || "http://127.0.0.1:11434"),
-      apiKey: keys.llmApiKey || "ollama",
+      baseUrl,
+      apiKey: resolveKeyForEndpoint("ollama", baseUrl, keys),
       defaultModel: resolveDefaultModelForProvider("ollama", keys, "qwen3:8b"),
       wire: "chat",
     };
   }
 
   // Auto-detection priority
-  if (keys.llmBaseUrl) {
+  const autoBaseUrl = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: true });
+  if (autoBaseUrl) {
     return {
       provider: "custom",
-      baseUrl: trimTrailingSlash(keys.llmBaseUrl),
-      apiKey: keys.llmApiKey || keys.openaiKey || "local",
+      baseUrl: autoBaseUrl,
+      apiKey: resolveKeyForEndpoint("custom", autoBaseUrl, keys),
       defaultModel: resolveDefaultModelForProvider("custom", keys, "gpt-5.4-mini"),
       wire: openaiWire,
     };
@@ -334,7 +404,7 @@ export function resolveLlmBackend(keys = null) {
     return {
       provider: "ollama",
       baseUrl: normalizeOllamaBaseUrl(keys.ollamaHost),
-      apiKey: keys.llmApiKey || "ollama",
+      apiKey: keys.ollamaApiKey || "ollama",
       defaultModel: resolveDefaultModelForProvider("ollama", keys, "qwen3:8b"),
       wire: "chat",
     };
@@ -369,17 +439,6 @@ export function estimateUniversalCostUsd(model, usage = null, { provider = "", b
   const uncachedIn = Math.max(0, promptToks - cachedToks);
   const outToks = Number(usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount ?? 0);
   return (uncachedIn * rates.in + cachedToks * (rates.cachedIn ?? rates.in) + outToks * rates.out) / 1_000_000;
-}
-
-function keyForProviderFromKeys(provider, keys) {
-  if (!keys || typeof keys !== "object") return "";
-  if (provider === "openrouter") return keys.openrouterKey || keys.llmApiKey || "";
-  if (provider === "openai") return keys.openaiKey || keys.llmApiKey || "";
-  if (provider === "anthropic") return keys.anthropicKey || keys.llmApiKey || "";
-  if (provider === "gemini") return keys.geminiKey || keys.llmApiKey || "";
-  if (provider === "ollama") return keys.llmApiKey || "ollama";
-  if (provider === "custom") return keys.llmApiKey || keys.openaiKey || "local";
-  return "";
 }
 
 function normalizeModelsForProvider(models, provider, defaultModel, keys) {
@@ -464,12 +523,8 @@ function extractAnthropicText(data) {
 function extractGeminiText(data) {
   const parts = data?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) return "";
-  const nonThought = parts
-    .filter((p) => !p?.thought && typeof p?.text === "string")
-    .map((p) => p.text);
-  if (nonThought.length) return nonThought.join("\n");
   return parts
-    .filter((p) => typeof p?.text === "string")
+    .filter((p) => !p?.thought && typeof p?.text === "string")
     .map((p) => p.text)
     .join("\n");
 }
@@ -485,11 +540,7 @@ function isOpenAiReasoningModel(model) {
 }
 
 function sanitizeErrorSnippet(text, secret) {
-  let out = String(text || "").slice(0, 180);
-  if (secret && secret.length >= 6) {
-    out = out.split(secret).join("[REDACTED]");
-  }
-  return out;
+  return redactSecrets(String(text || ""), secret ? [secret] : []).slice(0, 180);
 }
 
 async function runChatWire({
@@ -809,12 +860,15 @@ async function runGeminiWire({
   const { system, turns } = splitSystemAndTurns(messages);
   const effectiveMax = Math.min(8192, Math.max(400, Number(maxTokens || 1600)));
   const cleanBase = trimTrailingSlash(baseUrl);
-  const endpoint = `${cleanBase}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const endpoint = `${cleanBase}/models/${encodeURIComponent(model)}:generateContent`;
 
   const contents = turns.map((t) => ({
     role: t.role === "assistant" ? "model" : "user",
     parts: [{ text: t.content }],
   }));
+
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers["x-goog-api-key"] = apiKey;
 
   const sendReq = async (useJsonMime = Boolean(jsonMode)) => {
     const body = {
@@ -828,7 +882,7 @@ async function runGeminiWire({
     };
     return fetchImpl(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(body),
       signal,
     });
@@ -890,16 +944,18 @@ export async function callUniversalLlmJson({
 }) {
   const resolved = keys ? resolveLlmBackend(keys) : null;
   const explicitProvider = String(provider || "").trim().toLowerCase();
+  const keysProvider = String(keys?.llmProvider || "").trim().toLowerCase();
   const effProvider =
     explicitProvider ||
     resolved?.provider ||
+    (keysProvider && keysProvider !== "auto" ? keysProvider : "") ||
     (baseUrl ? "custom" : apiKey ? "openrouter" : "");
 
   if (!effProvider) {
     return {
       ok: false,
       provider: "",
-      error: "No LLM provider configured (set OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OLLAMA_HOST, or LS_LLM_BASE_URL)",
+      error: "No LLM provider configured (set OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OLLAMA_HOST, or FALCONET_LLM_BASE_URL)",
       elapsed_ms: 0,
       cost_usd: 0,
     };
@@ -907,16 +963,19 @@ export async function callUniversalLlmJson({
 
   const defaults = PROVIDER_DEFAULTS[effProvider] || PROVIDER_DEFAULTS.custom;
   const providerMatchesResolved = Boolean(resolved && resolved.provider === effProvider);
+  const allowOpenAiBase = effProvider === "openai" || effProvider === "custom";
+  const configuredCustomBase = getConfiguredBaseUrl(keys, { allowOpenAiBaseUrl: allowOpenAiBase });
 
   const effBaseUrl = trimTrailingSlash(
     baseUrl ||
       (providerMatchesResolved ? resolved.baseUrl : "") ||
-      (effProvider === "ollama" ? normalizeOllamaBaseUrl(keys?.ollamaHost || "") : defaults.baseUrl)
+      (effProvider === "ollama"
+        ? normalizeOllamaBaseUrl(keys?.ollamaHost || configuredCustomBase || "")
+        : configuredCustomBase || defaults.baseUrl)
   );
   const effApiKey =
     apiKey ||
-    (providerMatchesResolved ? resolved.apiKey : "") ||
-    keyForProviderFromKeys(effProvider, keys);
+    resolveKeyForEndpoint(effProvider, effBaseUrl, keys);
 
   const requiresKey = ["openrouter", "openai", "anthropic", "gemini"].includes(effProvider);
   if (requiresKey && !effApiKey) {

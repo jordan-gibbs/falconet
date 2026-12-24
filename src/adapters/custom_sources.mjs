@@ -4,21 +4,99 @@
  * Lets operators wire any external or internal REST/JSON search API (FRED, USPTO,
  * company wiki, custom microservice, etc.) without editing code:
  *   1. Inline JSON array via `FALCONET_CUSTOM_SOURCES` (Node + Cloudflare Workers)
- *   2. JSON config file via `FALCONET_SOURCES_FILE`, `./falconet.sources.json`,
- *      or global OS config `<appConfigDir>/sources.json` (Node >= 20)
+ *   2. JSON config file via `FALCONET_SOURCES_FILE`, global OS config
+ *      `<appConfigDir>/sources.json`, or `<cwd>/falconet.sources.json` ONLY when
+ *      `FALCONET_TRUST_WORKSPACE_SOURCES=1` is explicitly set (Node >= 20)
  *
  * Security boundaries:
- *   - `${ENV_VAR}` header placeholders resolve ONLY from env / process.env and are NEVER logged.
- *   - Public SSRF validation (`sanitizePublicUrl`) is enforced on target & result URLs unless
- *     the operator explicitly sets `allowPrivateHost: true` on that source definition.
- *   - Sources with unresolved `${ENV_VAR}` placeholders in Authorization / API-key headers are skipped safely.
+ *   - `${ENV_VAR}` header placeholders resolve ONLY from non-denylisted env vars and are NEVER logged.
+ *   - If ANY `${ENV_VAR}` placeholder in ANY header is blocked or missing, the entire source aborts.
+ *   - Public SSRF validation (`sanitizePublicUrl`) is enforced on target, redirect, & result URLs;
+ *     `allowPrivateHost: true` is honored ONLY when `FALCONET_ALLOW_PRIVATE_SOURCES=1` is also set.
+ *   - Config size (128 KB) and response body size (2 MB) are strictly bounded.
  *
  * Pure Web-standard ESM (lazy Node `fs`/`path` import only in Node runtime).
  */
-import { getAppConfigDir, getEnv } from "../core/env.mjs";
-import { clipText, fetchWithTimeout, sanitizePublicUrl } from "../core/utils.mjs";
+import { getAppConfigDir, getEnv, isCloudflareWorkerRuntime } from "../core/env.mjs";
+import { clipText, isPrivateHost, redactSecrets, safeRedirectFetch, sanitizePublicUrl } from "../core/utils.mjs";
 
 const CUSTOM_UA = "Falconet/0.1 (+https://falconet.dev)";
+const MAX_CONFIG_BYTES = 128 * 1024;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+
+const BLOCKED_ENV_NAMES = new Set([
+  "OPENROUTER_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "PARALLEL_API_KEY",
+  "KEENABLE_API_KEY",
+  "EXA_API_KEY",
+  "TAVILY_API_KEY",
+  "BRAVE_API_KEY",
+  "LINKUP_API_KEY",
+  "PERPLEXITY_API_KEY",
+  "SERPER_API_KEY",
+  "GITHUB_TOKEN",
+  "COURTLISTENER_API_TOKEN",
+  "STACKEXCHANGE_KEY",
+  "FALCONET_API_KEYS",
+  "FALCONET_LLM_API_KEY",
+  "FALCONET_DECISIONS_API_KEY",
+  "LS_API_KEYS",
+  "LS_LLM_API_KEY",
+  "LS_DECISIONS_API_KEY",
+  "OLLAMA_API_KEY",
+  "NPM_TOKEN",
+  "GH_TOKEN",
+]);
+
+const BLOCKED_ENV_PREFIXES = [
+  "AWS_",
+  "GCP_",
+  "AZURE_",
+  "CLOUDFLARE_",
+  "GH_TOKEN",
+  "GITHUB_",
+];
+
+const KEYWORD_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can", "check", "could",
+  "current", "did", "do", "does", "find", "for", "from", "get", "give", "had", "has", "have",
+  "how", "i", "if", "in", "into", "is", "it", "its", "latest", "may", "me", "might", "my",
+  "of", "on", "or", "our", "out", "please", "recent", "should", "show", "tell", "than", "that",
+  "the", "their", "them", "then", "there", "these", "they", "this", "those", "to", "us", "was",
+  "we", "were", "what", "when", "where", "which", "who", "whom", "whose", "why", "will", "with",
+  "would", "you", "your", "about",
+]);
+
+function isTruthyEnvFlag(name, envObj = null) {
+  const val = getEnv(name, envObj, "").toLowerCase();
+  return val === "1" || val === "true";
+}
+
+function utf8ByteLength(text) {
+  return new TextEncoder().encode(String(text || "")).byteLength;
+}
+
+function isBlockedEnvVar(varName) {
+  const upper = String(varName || "").trim().toUpperCase();
+  if (!upper) return true;
+  if (BLOCKED_ENV_NAMES.has(upper)) return true;
+  return BLOCKED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+function extractSearchKeywords(query) {
+  const raw = String(query || "").trim();
+  if (!raw) return "";
+  const cleaned = raw
+    .replace(/[?!,;:"'()[\]{}]+/g, " ")
+    .split(/\s+/)
+    .map((t) => t.replace(/^[._/-]+|[._/-]+$/g, ""))
+    .filter((t) => t.length >= 2 && !KEYWORD_STOPWORDS.has(t.toLowerCase()));
+  return cleaned.length ? cleaned.join(" ") : raw;
+}
 
 function safeSlug(raw, idx = 0) {
   const cleaned = String(raw || "")
@@ -66,9 +144,14 @@ function extractItemsArray(payload, resultsPath) {
 }
 
 function substituteQueryTemplate(value, query, encodeForUrl = false) {
-  const replacement = encodeForUrl ? encodeURIComponent(query) : String(query || "");
+  const rawQuery = String(query || "");
+  const keywords = extractSearchKeywords(rawQuery);
+  const queryRep = encodeForUrl ? encodeURIComponent(rawQuery) : rawQuery;
+  const kwRep = encodeForUrl ? encodeURIComponent(keywords) : keywords;
   if (typeof value === "string") {
-    return value.replace(/\{\{\s*query\s*\}\}/gi, replacement);
+    return value
+      .replace(/\{\{\s*query\s*\}\}/gi, queryRep)
+      .replace(/\{\{\s*keywords\s*\}\}/gi, kwRep);
   }
   if (Array.isArray(value)) {
     return value.map((item) => substituteQueryTemplate(item, query, encodeForUrl));
@@ -86,67 +169,109 @@ function substituteQueryTemplate(value, query, encodeForUrl = false) {
 function resolveHeaderPlaceholders(rawHeaders, envObj = null) {
   const resolved = {};
   const secrets = [];
-  let missingSecretVar = "";
 
   if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) {
-    return { headers: resolved, secrets, missingSecretVar };
+    return { headers: resolved, secrets, error: "" };
   }
 
   for (const [headerName, rawVal] of Object.entries(rawHeaders)) {
     if (!headerName || rawVal === undefined || rawVal === null) continue;
     const strVal = String(rawVal);
-    let missingInHeader = "";
-    const replaced = strVal.replace(/\$\{([A-Z0-9_]+)\}/g, (_, varName) => {
+    let placeholderErr = "";
+    const replaced = strVal.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_, varName) => {
+      if (placeholderErr) return "";
+      if (isBlockedEnvVar(varName)) {
+        placeholderErr = `blocked_env:${varName}`;
+        return "";
+      }
       const val = getEnv(varName, envObj, "");
       if (!val) {
-        missingInHeader = varName;
+        placeholderErr = `missing_env:${varName}`;
         return "";
       }
       secrets.push(val);
       return val;
     });
-    if (missingInHeader) {
-      if (/^(authorization|x-api-key|api-key|x-auth-token)$/i.test(headerName)) {
-        missingSecretVar = missingInHeader;
-      }
-      continue;
+    if (placeholderErr) {
+      return { headers: {}, secrets: [], error: placeholderErr };
     }
     if (replaced.trim()) {
       resolved[headerName] = replaced;
     }
   }
 
-  return { headers: resolved, secrets, missingSecretVar };
+  return { headers: resolved, secrets, error: "" };
 }
 
-function redactSecrets(text, secrets = []) {
-  let out = String(text || "");
-  for (const sec of secrets) {
-    if (sec && sec.length >= 4) out = out.replaceAll(sec, "[REDACTED]");
-  }
-  return out;
-}
-
-function validateTargetUrl(rawUrl, allowPrivateHost = false) {
+function validateTargetUrl(rawUrl, allowPrivateHost = false, allowPrivateEnv = false) {
   const trimmed = String(rawUrl || "").trim();
   if (!trimmed) return { ok: false, error: "empty_url" };
-  if (!allowPrivateHost) {
-    const safe = sanitizePublicUrl(trimmed);
-    return safe.ok ? { ok: true, url: safe.url, origin: new URL(safe.url).origin } : { ok: false, error: safe.reason || "blocked_url" };
-  }
+  let parsed;
   try {
-    const u = new URL(trimmed);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return { ok: false, error: "bad_protocol" };
-    return { ok: true, url: u.toString(), origin: u.origin };
+    parsed = new URL(trimmed);
   } catch {
     return { ok: false, error: "invalid_url" };
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "bad_protocol" };
+  }
+  if (isPrivateHost(parsed.hostname)) {
+    if (allowPrivateHost && allowPrivateEnv) {
+      return { ok: true, url: parsed.toString(), origin: parsed.origin };
+    }
+    return { ok: false, error: "private_host_disabled" };
+  }
+  const safe = sanitizePublicUrl(trimmed);
+  return safe.ok
+    ? { ok: true, url: safe.url, origin: new URL(safe.url).origin }
+    : { ok: false, error: safe.reason || "blocked_url" };
 }
 
-function sanitizeResultUrl(rawUrl, sourceOrigin, allowPrivateHost = false) {
+async function readBoundedResponseText(resp, maxBytes = MAX_RESPONSE_BYTES) {
+  const clHeader = resp.headers?.get?.("content-length");
+  if (clHeader !== null && clHeader !== undefined && clHeader !== "") {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      resp.body?.cancel?.().catch(() => {});
+      throw new Error("response_too_large");
+    }
+  }
+
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const len = value?.byteLength || 0;
+        totalBytes += len;
+        if (totalBytes > maxBytes) {
+          reader.cancel().catch(() => {});
+          throw new Error("response_too_large");
+        }
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+      chunks.push(decoder.decode());
+      return chunks.join("");
+    } finally {
+      reader.releaseLock?.();
+    }
+  }
+
+  const txt = await resp.text();
+  if (utf8ByteLength(txt) > maxBytes) {
+    throw new Error("response_too_large");
+  }
+  return txt;
+}
+
+function sanitizeResultUrl(rawUrl, sourceOrigin, effectiveAllowPrivate = false) {
   const safe = sanitizePublicUrl(rawUrl);
   if (safe.ok) return { ok: true, url: safe.url, host: safe.host, allowPrivateUrl: false };
-  if (!allowPrivateHost) return { ok: false };
+  if (!effectiveAllowPrivate) return { ok: false };
   try {
     const u = new URL(String(rawUrl || "").trim());
     if ((u.protocol === "http:" || u.protocol === "https:") && u.origin === sourceOrigin) {
@@ -216,12 +341,16 @@ function parseSourcesJson(rawText) {
 }
 
 /**
- * Loads declarative custom HTTP source definitions from env JSON or Node config file.
+ * Loads declarative custom HTTP source definitions from env JSON or trusted Node config file.
  * Safe in Cloudflare Workers (skips filesystem reads automatically).
+ * Does NOT auto-load `<cwd>/falconet.sources.json` unless `FALCONET_TRUST_WORKSPACE_SOURCES=1`.
  */
 export async function loadCustomSourcesConfig({ env = null, cwd = "", homeDir = undefined } = {}) {
   const inlineJson = getEnv("FALCONET_CUSTOM_SOURCES", env, "");
   if (inlineJson) {
+    if (utf8ByteLength(inlineJson) > MAX_CONFIG_BYTES) {
+      return { sources: [], sourceOrigin: "env:FALCONET_CUSTOM_SOURCES", error: "config_too_large" };
+    }
     try {
       return { sources: parseSourcesJson(inlineJson), sourceOrigin: "env:FALCONET_CUSTOM_SOURCES" };
     } catch {
@@ -229,7 +358,7 @@ export async function loadCustomSourcesConfig({ env = null, cwd = "", homeDir = 
     }
   }
 
-  if (typeof process === "undefined" || !process.versions?.node) {
+  if (isCloudflareWorkerRuntime() || typeof process === "undefined" || !process.versions?.node) {
     return { sources: [], sourceOrigin: "" };
   }
 
@@ -237,6 +366,7 @@ export async function loadCustomSourcesConfig({ env = null, cwd = "", homeDir = 
     const fs = await import("node:fs");
     const path = await import("node:path");
     const explicitFile = getEnv("FALCONET_SOURCES_FILE", env, "");
+    const trustWorkspace = isTruthyEnvFlag("FALCONET_TRUST_WORKSPACE_SOURCES", env);
     const effectiveCwd = cwd || (() => {
       try {
         return process.cwd();
@@ -244,16 +374,24 @@ export async function loadCustomSourcesConfig({ env = null, cwd = "", homeDir = 
         return "";
       }
     })();
-    const globalDir = getAppConfigDir(homeDir !== undefined ? { homeDir } : {});
+    const globalDir = getAppConfigDir({
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(env ? { env } : {}),
+    });
     const candidates = [
       explicitFile,
-      effectiveCwd ? path.join(effectiveCwd, "falconet.sources.json") : "",
+      trustWorkspace && effectiveCwd ? path.join(effectiveCwd, "falconet.sources.json") : "",
       globalDir ? path.join(globalDir, "sources.json") : "",
     ].filter(Boolean);
 
     for (const filePath of candidates) {
       const resolved = path.resolve(filePath);
       if (!fs.existsSync(resolved)) continue;
+      const st = fs.statSync(resolved);
+      if (!st.isFile()) continue;
+      if (st.size > MAX_CONFIG_BYTES) {
+        return { sources: [], sourceOrigin: resolved, error: "config_too_large" };
+      }
       const raw = fs.readFileSync(resolved, "utf8");
       return { sources: parseSourcesJson(raw), sourceOrigin: resolved };
     }
@@ -275,7 +413,7 @@ export async function inspectCustomSources({ env = null, cwd = "", homeDir = und
     sources: loaded.sources.map((s) => {
       let hostDisplay = "";
       try {
-        const u = new URL(s.url.replace(/\{\{\s*query\s*\}\}/gi, "q"));
+        const u = new URL(s.url.replace(/\{\{\s*(?:query|keywords)\s*\}\}/gi, "q"));
         hostDisplay = `${u.protocol}//${u.host}`;
       } catch {
         hostDisplay = "[invalid-url]";
@@ -305,24 +443,26 @@ function shouldRunCustomSource(source, query, explicitSlugs = []) {
 
 async function runSingleCustomSource(source, { query, env = null, timeoutMs = 3500, fetchImpl = fetch }) {
   const t0 = performance.now();
-  const { headers: resolvedHeaders, secrets, missingSecretVar } = resolveHeaderPlaceholders(source.headers, env);
-  if (missingSecretVar) {
+  const { headers: resolvedHeaders, secrets, error: headerError } = resolveHeaderPlaceholders(source.headers, env);
+  if (headerError) {
     return {
       ok: false,
       adapter: source.slug,
       results: [],
       elapsed_ms: 0,
-      error: `missing_env:${missingSecretVar}`,
+      error: headerError,
     };
   }
 
   let targetUrl = substituteQueryTemplate(source.url, query, true);
-  if (source.method === "GET" && !/\{\{\s*query\s*\}\}/i.test(source.url)) {
+  if (source.method === "GET" && !/\{\{\s*(?:query|keywords)\s*\}\}/i.test(source.url)) {
     const sep = targetUrl.includes("?") ? "&" : "?";
     targetUrl = `${targetUrl}${sep}q=${encodeURIComponent(query)}`;
   }
 
-  const validTarget = validateTargetUrl(targetUrl, source.allowPrivateHost);
+  const allowPrivateEnv = isTruthyEnvFlag("FALCONET_ALLOW_PRIVATE_SOURCES", env);
+  const effectiveAllowPrivate = Boolean(source.allowPrivateHost && allowPrivateEnv);
+  const validTarget = validateTargetUrl(targetUrl, source.allowPrivateHost, allowPrivateEnv);
   if (!validTarget.ok) {
     return {
       ok: false,
@@ -348,8 +488,14 @@ async function runSingleCustomSource(source, { query, env = null, timeoutMs = 35
       init.body = typeof bodyPayload === "string" ? bodyPayload : JSON.stringify(bodyPayload);
     }
 
-    const resp = await fetchWithTimeout(validTarget.url, init, timeoutMs, fetchImpl);
+    const resp = await safeRedirectFetch(validTarget.url, init, {
+      allowPrivateHost: effectiveAllowPrivate,
+      maxRedirects: MAX_REDIRECTS,
+      timeoutMs,
+      fetchImpl,
+    });
     if (!resp.ok) {
+      resp.body?.cancel?.().catch(() => {});
       return {
         ok: false,
         adapter: source.slug,
@@ -359,7 +505,8 @@ async function runSingleCustomSource(source, { query, env = null, timeoutMs = 35
       };
     }
 
-    const payload = await resp.json();
+    const rawBody = await readBoundedResponseText(resp, MAX_RESPONSE_BYTES);
+    const payload = JSON.parse(rawBody);
     const rawItems = extractItemsArray(payload, source.resultsPath);
     const results = [];
 
@@ -379,7 +526,7 @@ async function runSingleCustomSource(source, { query, env = null, timeoutMs = 35
         "";
       const rawDate = getByDotPath(item, source.fields.date) || item.date || item.published_at || item.updated_at || "";
 
-      const safeUrl = sanitizeResultUrl(rawUrl, validTarget.origin, source.allowPrivateHost);
+      const safeUrl = sanitizeResultUrl(rawUrl, validTarget.origin, effectiveAllowPrivate);
       if (!safeUrl.ok) continue;
 
       const text = clipText(typeof rawText === "string" ? rawText : JSON.stringify(rawText), 1000);

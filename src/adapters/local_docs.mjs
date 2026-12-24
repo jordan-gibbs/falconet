@@ -2,17 +2,23 @@
  * Zero-Dependency Local Markdown / Docs Folder Adapter (`src/adapters/local_docs.mjs`).
  *
  * Configured via `FALCONET_LOCAL_DOCS_DIR` (supports one or multiple directories).
- * Builds an in-memory section-level BM25 index over `.md`, `.mdx`, `.txt`, `.rst`, and `.json`
- * files so agents can search a local docs repo, runbooks folder, or Obsidian vault alongside
- * live web search in Node >= 20 (cleanly no-ops in Cloudflare Workers).
+ * Builds an in-memory section-level BM25 index over `.md`, `.mdx`, `.txt`, and `.rst`
+ * files (plus `.json` only when `FALCONET_LOCAL_DOCS_JSON=1`) so agents can search a
+ * local docs repo, runbooks folder, or Obsidian vault alongside live web search in
+ * Node >= 20 (cleanly no-ops in Cloudflare Workers).
  */
-import { getEnv } from "../core/env.mjs";
+import { getEnv, isCloudflareWorkerRuntime } from "../core/env.mjs";
 import { clipText } from "../core/utils.mjs";
 
-const ALLOWED_EXTS = new Set([".md", ".mdx", ".txt", ".rst", ".json"]);
+const DEFAULT_ALLOWED_EXTS = new Set([".md", ".mdx", ".txt", ".rst"]);
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", ".nuxt", ".wrangler", ".cache", ".venv", "venv"]);
+const SENSITIVE_FILE_RE = /secret|cred|token|key|password|private|auth|id_rsa|\.pem|recovery|backup/i;
+const MAX_DEPTH = 8;
 const MAX_FILES = 2000;
 const MAX_FILE_BYTES = 512 * 1024;
+const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_CHUNKS = 8000;
+const MAX_CACHE_ENTRIES = 8;
 
 const STOPWORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can", "could",
@@ -25,6 +31,17 @@ const STOPWORDS = new Set([
 ]);
 
 const localIndexCache = new Map();
+
+function putLocalIndexCache(cacheKey, idx) {
+  if (localIndexCache.has(cacheKey)) {
+    localIndexCache.delete(cacheKey);
+  }
+  localIndexCache.set(cacheKey, idx);
+  while (localIndexCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = localIndexCache.keys().next().value;
+    localIndexCache.delete(oldest);
+  }
+}
 
 export function clearLocalDocsCache() {
   localIndexCache.clear();
@@ -43,9 +60,9 @@ function stem(tok) {
 function tokenize(text) {
   return String(text || "")
     .toLowerCase()
-    .replace(/[^a-z0-9._/@-]+/g, " ")
+    .replace(/[^\p{L}\p{N}._/@-]+/gu, " ")
     .split(/\s+/)
-    .map((t) => t.replace(/^[._/-]+|[._/-]+$/g, ""))
+    .map((t) => t.replace(/^[._/@-]+|[._/@-]+$/g, ""))
     .filter((t) => t.length >= 2 && !STOPWORDS.has(t))
     .map(stem);
 }
@@ -59,7 +76,8 @@ function slugifyHeading(raw) {
 }
 
 /**
- * Splits `FALCONET_LOCAL_DOCS_DIR` into clean directory paths across Windows (`;` / `,`) and POSIX (`:` / `;` / `,`).
+ * Splits `FALCONET_LOCAL_DOCS_DIR` into clean directory paths across Windows (`;`) and POSIX (`:` / `;`).
+ * Never splits on `,` so paths containing commas stay intact.
  */
 export function parseLocalDocsDirs(raw, platform = typeof process !== "undefined" ? process.platform : "linux") {
   if (Array.isArray(raw)) {
@@ -69,8 +87,8 @@ export function parseLocalDocsDirs(raw, platform = typeof process !== "undefined
   if (!str) return [];
   const parts =
     platform === "win32"
-      ? str.split(/[;,]+/)
-      : str.split(/[:;,]+/);
+      ? str.split(/;+/)
+      : str.split(/[:;]+/);
   return parts.map((s) => s.trim()).filter(Boolean);
 }
 
@@ -124,33 +142,43 @@ function buildLocalBm25Index(chunks, signature) {
   const avgdl = docs.reduce((acc, d) => acc + d.len, 0) / N;
   const idf = new Map();
   for (const [tok, count] of df.entries()) {
-    idf.set(tok, Math.log(1 + (N - count + 0.5) / (count + 0.5)));
+    idf.set(tok, Math.max(1.0, Math.log(1 + (N - count + 0.5) / (count + 0.5))));
   }
 
   return { docs, idf, avgdl, signature, chunkCount: docs.length };
 }
 
-async function loadOrBuildLocalIndex(dirs) {
+function isWithinRoot(realTarget, realRoot, pathMod) {
+  const rel = pathMod.relative(realRoot, realTarget);
+  return rel !== "" && !rel.startsWith("..") && !pathMod.isAbsolute(rel);
+}
+
+async function loadOrBuildLocalIndex(dirs, { allowJson = false } = {}) {
   const fs = await import("node:fs");
   const path = await import("node:path");
+
+  const allowedExts = allowJson ? new Set([...DEFAULT_ALLOWED_EXTS, ".json"]) : DEFAULT_ALLOWED_EXTS;
 
   const resolvedDirs = [];
   for (const d of dirs) {
     try {
       const full = path.resolve(d);
-      if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
-        resolvedDirs.push(full);
+      if (!fs.existsSync(full)) continue;
+      const realRoot = fs.realpathSync(full);
+      if (fs.statSync(realRoot).isDirectory()) {
+        resolvedDirs.push(realRoot);
       }
     } catch {}
   }
   if (!resolvedDirs.length) return null;
 
-  const cacheKey = resolvedDirs.join("|");
+  const cacheKey = `${resolvedDirs.join("|")}::json=${allowJson ? 1 : 0}`;
   const fileList = [];
-  let sigParts = [];
+  const sigParts = [];
+  let totalBytes = 0;
 
-  const walk = (rootDir, rootAlias, curDir) => {
-    if (fileList.length >= MAX_FILES) return;
+  const walk = (rootDir, rootAlias, curDir, depth) => {
+    if (depth > MAX_DEPTH || fileList.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) return;
     let entries;
     try {
       entries = fs.readdirSync(curDir, { withFileTypes: true });
@@ -158,48 +186,78 @@ async function loadOrBuildLocalIndex(dirs) {
       return;
     }
     for (const ent of entries) {
-      if (fileList.length >= MAX_FILES) break;
-      if (ent.name.startsWith(".") && ent.name !== ".env.example") continue;
+      if (fileList.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) break;
+      if (ent.name.startsWith(".")) continue;
+      if (typeof ent.isSymbolicLink === "function" && ent.isSymbolicLink()) continue;
+
       const full = path.join(curDir, ent.name);
-      if (ent.isDirectory()) {
-        if (SKIP_DIRS.has(ent.name)) continue;
-        walk(rootDir, rootAlias, full);
-      } else if (ent.isFile()) {
-        const ext = path.extname(ent.name).toLowerCase();
-        if (!ALLOWED_EXTS.has(ext)) continue;
+      let lst;
+      try {
+        lst = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) continue;
+
+      if (lst.isDirectory()) {
+        if (SKIP_DIRS.has(ent.name) || depth + 1 > MAX_DEPTH) continue;
         try {
-          const st = fs.statSync(full);
-          if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
-          const relPath = path.relative(rootDir, full).replace(/\\/g, "/");
-          fileList.push({ full, rootAlias, relPath, mtimeMs: st.mtimeMs, size: st.size });
-          sigParts.push(`${relPath}:${Math.round(st.mtimeMs)}:${st.size}`);
+          const realSub = fs.realpathSync(full);
+          if (!isWithinRoot(realSub, rootDir, path)) continue;
+          walk(rootDir, rootAlias, realSub, depth + 1);
+        } catch {}
+      } else if (lst.isFile()) {
+        if (SENSITIVE_FILE_RE.test(ent.name)) continue;
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!allowedExts.has(ext)) continue;
+        if (lst.size === 0 || lst.size > MAX_FILE_BYTES) continue;
+        if (totalBytes + lst.size > MAX_TOTAL_BYTES) continue;
+        try {
+          const realFile = fs.realpathSync(full);
+          if (!isWithinRoot(realFile, rootDir, path)) continue;
+          const relPath = path.relative(rootDir, realFile).replace(/\\/g, "/");
+          totalBytes += lst.size;
+          fileList.push({ full: realFile, rootDir, rootAlias, relPath, mtimeMs: lst.mtimeMs, size: lst.size });
+          sigParts.push(`${relPath}:${Math.round(lst.mtimeMs)}:${lst.size}`);
         } catch {}
       }
     }
   };
 
   resolvedDirs.forEach((dir, idx) => {
-    const base = path.basename(dir).toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || `docs${idx + 1}`;
-    walk(dir, resolvedDirs.length > 1 ? `${base}-${idx + 1}` : base, dir);
+    const base =
+      path
+        .basename(dir)
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || `docs${idx + 1}`;
+    walk(dir, resolvedDirs.length > 1 ? `${base}-${idx + 1}` : base, dir, 0);
   });
 
   const signature = `${fileList.length}|${sigParts.join(";")}`;
   const cached = localIndexCache.get(cacheKey);
   if (cached && cached.signature === signature) {
+    putLocalIndexCache(cacheKey, cached);
     return cached;
   }
 
   const chunks = [];
   for (const f of fileList) {
+    if (chunks.length >= MAX_CHUNKS) break;
     let raw = "";
     try {
-      raw = fs.readFileSync(f.full, "utf8");
+      const lst = fs.lstatSync(f.full);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_FILE_BYTES) continue;
+      const realCheck = fs.realpathSync(f.full);
+      if (!isWithinRoot(realCheck, f.rootDir, path)) continue;
+      raw = fs.readFileSync(realCheck, "utf8");
     } catch {
       continue;
     }
     const publishedAt = f.mtimeMs > 0 ? new Date(f.mtimeMs).toISOString().slice(0, 10) : "";
     const sections = splitMarkdownSections(raw, f.relPath);
     for (const sec of sections) {
+      if (chunks.length >= MAX_CHUNKS) break;
       const slug = slugifyHeading(sec.heading);
       const url = `local://${f.rootAlias}/${f.relPath}${slug && sec.heading !== f.relPath ? `#${slug}` : ""}`;
       chunks.push({
@@ -213,7 +271,7 @@ async function loadOrBuildLocalIndex(dirs) {
   }
 
   const idx = buildLocalBm25Index(chunks, signature);
-  localIndexCache.set(cacheKey, idx);
+  putLocalIndexCache(cacheKey, idx);
   return idx;
 }
 
@@ -223,7 +281,7 @@ async function loadOrBuildLocalIndex(dirs) {
  */
 export async function searchLocalDocs({ query, dirs = "", maxResults = 5, env = null } = {}) {
   const t0 = performance.now();
-  if (typeof process === "undefined" || !process.versions?.node) {
+  if (isCloudflareWorkerRuntime() || typeof process === "undefined" || !process.versions?.node) {
     return { ok: true, adapter: "local_docs", results: [], elapsed_ms: 0, skipped: "non_node_runtime" };
   }
 
@@ -238,8 +296,11 @@ export async function searchLocalDocs({ query, dirs = "", maxResults = 5, env = 
     return { ok: true, adapter: "local_docs", results: [], elapsed_ms: 0 };
   }
 
+  const allowJsonVal = getEnv("FALCONET_LOCAL_DOCS_JSON", env, "").toLowerCase();
+  const allowJson = allowJsonVal === "1" || allowJsonVal === "true";
+
   try {
-    const idx = await loadOrBuildLocalIndex(dirList);
+    const idx = await loadOrBuildLocalIndex(dirList, { allowJson });
     if (!idx || !idx.docs.length) {
       return { ok: true, adapter: "local_docs", results: [], elapsed_ms: Math.round(performance.now() - t0) };
     }
@@ -247,6 +308,7 @@ export async function searchLocalDocs({ query, dirs = "", maxResults = 5, env = 
     const k1 = 1.2;
     const b = 0.75;
     const minHits = qToks.length >= 2 ? 2 : 1;
+    const minScore = idx.docs.length <= 3 ? 0.9 : 2.2;
     const scored = [];
 
     for (const d of idx.docs) {
@@ -259,7 +321,7 @@ export async function searchLocalDocs({ query, dirs = "", maxResults = 5, env = 
         const idf = idx.idf.get(qt) || 1.0;
         score += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + b * (d.len / idx.avgdl))));
       }
-      if (hits >= minHits && score >= 2.2) {
+      if (hits >= minHits && score >= minScore) {
         scored.push({ chunk: d.chunk, score, hits });
       }
     }
@@ -284,13 +346,13 @@ export async function searchLocalDocs({ query, dirs = "", maxResults = 5, env = 
       elapsed_ms: Math.round(performance.now() - t0),
       chunks_indexed: idx.chunkCount,
     };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       adapter: "local_docs",
       results: [],
       elapsed_ms: Math.round(performance.now() - t0),
-      error: String(err?.message || err),
+      error: "local_docs_read_failed",
     };
   }
 }

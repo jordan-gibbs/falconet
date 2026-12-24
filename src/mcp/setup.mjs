@@ -123,7 +123,12 @@ export function normalizeClients(clients) {
   return out;
 }
 
-function validateHttpUrl(rawUrl) {
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function validateHttpUrl(rawUrl, { allowInsecureHttp = false } = {}) {
   const trimmed = String(rawUrl || "").trim();
   if (!trimmed) {
     throw new Error("HTTP mode requires a valid http:// or https:// URL.");
@@ -136,6 +141,11 @@ function validateHttpUrl(rawUrl) {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol "${parsed.protocol}". Expected http: or https:.`);
+  }
+  if (parsed.protocol === "http:" && !allowInsecureHttp && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Insecure http:// URL is only allowed for loopback hosts (localhost, 127.0.0.1, [::1]). Use https:// for remote endpoints or pass --allow-insecure-http to override.`
+    );
   }
   return trimmed;
 }
@@ -165,7 +175,7 @@ function resolveStdioPath(stdioEntry) {
   return path.resolve(raw).replace(/\\/g, "/");
 }
 
-function normalizeEntry(entry, { uninstall = false } = {}) {
+function normalizeEntry(entry, { uninstall = false, allowInsecureHttp = false } = {}) {
   const serverName = String(entry?.serverName || SERVER_SLUG).trim() || SERVER_SLUG;
   if (uninstall && !entry) {
     return { serverName, transport: "stdio", command: "node", args: [DEFAULT_STDIO_ENTRY] };
@@ -177,7 +187,7 @@ function normalizeEntry(entry, { uninstall = false } = {}) {
   const transport = explicitTransport || (hasUrl ? "http" : "stdio");
 
   if (transport === "http") {
-    const url = uninstall && !hasUrl ? "" : validateHttpUrl(raw.url);
+    const url = uninstall && !hasUrl ? "" : validateHttpUrl(raw.url, { allowInsecureHttp });
     const headers = {};
     if (isPlainObject(raw.headers)) {
       for (const [k, v] of Object.entries(raw.headers)) {
@@ -227,9 +237,26 @@ function normalizeEntry(entry, { uninstall = false } = {}) {
   };
 }
 
-function writeTextFile(filePath, content) {
+function entryHasSecrets(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.bearerToken && String(entry.bearerToken).trim()) return true;
+  if (isPlainObject(entry.headers) && Object.keys(entry.headers).length > 0) return true;
+  if (isPlainObject(entry.env) && Object.keys(entry.env).length > 0) return true;
+  return false;
+}
+
+function writeTextFile(filePath, content, { sensitive = false } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, content, "utf8");
+  if (sensitive) {
+    fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Ignore chmod errors on platforms/filesystems without POSIX file modes
+    }
+  } else {
+    fs.writeFileSync(filePath, content, "utf8");
+  }
 }
 
 function upsertJsonMcpConfig({
@@ -353,7 +380,9 @@ function upsertJsonMcpConfig({
   };
 
   if (!dryRun) {
-    writeTextFile(filePath, JSON.stringify(next, null, 2) + "\n");
+    writeTextFile(filePath, JSON.stringify(next, null, 2) + "\n", {
+      sensitive: entryHasSecrets(entry),
+    });
   }
 
   return {
@@ -487,8 +516,72 @@ function parseTomlHeaderLine(line) {
   return null;
 }
 
+function parseTomlKeyAssignmentLine(line) {
+  let idx = 0;
+  while (idx < line.length && (line[idx] === " " || line[idx] === "\t")) idx++;
+  if (idx >= line.length || line[idx] === "#" || line[idx] === "[") return null;
+
+  const segments = [];
+  while (idx < line.length) {
+    while (idx < line.length && (line[idx] === " " || line[idx] === "\t")) idx++;
+    if (idx >= line.length) return null;
+
+    if (line[idx] === '"') {
+      idx++;
+      let val = "";
+      let closed = false;
+      while (idx < line.length) {
+        const ch = line[idx];
+        if (ch === "\\") {
+          if (idx + 1 >= line.length) return null;
+          const next = line[idx + 1];
+          if (next === "n") val += "\n";
+          else if (next === "r") val += "\r";
+          else if (next === "t") val += "\t";
+          else if (next === "b") val += "\b";
+          else if (next === "f") val += "\f";
+          else val += next;
+          idx += 2;
+          continue;
+        }
+        if (ch === '"') {
+          idx++;
+          closed = true;
+          break;
+        }
+        val += ch;
+        idx++;
+      }
+      if (!closed) return null;
+      segments.push(val);
+    } else if (line[idx] === "'") {
+      idx++;
+      const endQuote = line.indexOf("'", idx);
+      if (endQuote === -1) return null;
+      segments.push(line.slice(idx, endQuote));
+      idx = endQuote + 1;
+    } else {
+      const start = idx;
+      while (idx < line.length && /[A-Za-z0-9_-]/.test(line[idx])) idx++;
+      if (idx === start) return null;
+      segments.push(line.slice(start, idx));
+    }
+
+    while (idx < line.length && (line[idx] === " " || line[idx] === "\t")) idx++;
+    if (line[idx] === ".") {
+      idx++;
+      continue;
+    }
+    if (line[idx] === "=") {
+      return segments.length > 0 ? { segments, valueStartIndex: idx + 1 } : null;
+    }
+    return null;
+  }
+  return null;
+}
+
 function advanceTomlMultilineState(line, state) {
-  let { inMultiBasic, inMultiLiteral } = state;
+  let { inMultiBasic, inMultiLiteral, bracketDepth = 0, braceDepth = 0 } = state;
   let i = 0;
   while (i < line.length) {
     if (inMultiBasic) {
@@ -547,19 +640,25 @@ function advanceTomlMultilineState(line, state) {
       i = end + 1;
       continue;
     }
+    if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
     i++;
   }
-  return { inMultiBasic, inMultiLiteral };
+  return { inMultiBasic, inMultiLiteral, bracketDepth, braceDepth };
 }
 
 function findTomlSections(lines) {
   const headers = [];
-  let state = { inMultiBasic: false, inMultiLiteral: false };
+  let state = { inMultiBasic: false, inMultiLiteral: false, bracketDepth: 0, braceDepth: 0 };
   for (let i = 0; i < lines.length; i++) {
-    if (!state.inMultiBasic && !state.inMultiLiteral) {
+    const isTopState = !state.inMultiBasic && !state.inMultiLiteral && state.bracketDepth === 0 && state.braceDepth === 0;
+    if (isTopState) {
       const parsed = parseTomlHeaderLine(lines[i]);
       if (parsed) {
         headers.push({ lineIndex: i, ...parsed });
+        continue;
       }
     }
     state = advanceTomlMultilineState(lines[i], state);
@@ -592,40 +691,129 @@ function isAnyServerSection(sec, slug) {
   return !sec.isArrayTable && sec.segments.length >= 2 && sec.segments[0] === "mcp_servers" && sec.segments[1] === slug;
 }
 
+function isMcpServersParentSection(sec) {
+  return !sec.isArrayTable && sec.segments.length === 1 && sec.segments[0] === "mcp_servers";
+}
+
+function findTomlDottedServerRanges(lines, sections, slug) {
+  const regions = [];
+  const topEnd = sections.length > 0 ? sections[0].start : lines.length;
+  if (topEnd > 0) {
+    regions.push({ start: 0, end: topEnd, scopeSegments: [], parentSection: null });
+  }
+  for (const sec of sections) {
+    if (isMcpServersParentSection(sec)) {
+      regions.push({
+        start: sec.start + 1,
+        end: sec.end,
+        scopeSegments: ["mcp_servers"],
+        parentSection: sec,
+      });
+    }
+  }
+
+  const ops = [];
+  for (const region of regions) {
+    const matchedInRegion = [];
+    let state = { inMultiBasic: false, inMultiLiteral: false, bracketDepth: 0, braceDepth: 0 };
+    for (let i = region.start; i < region.end; i++) {
+      const isTopState = !state.inMultiBasic && !state.inMultiLiteral && state.bracketDepth === 0 && state.braceDepth === 0;
+      if (isTopState) {
+        const parsed = parseTomlKeyAssignmentLine(lines[i]);
+        if (parsed) {
+          const fullPath = [...region.scopeSegments, ...parsed.segments];
+          const nextState = advanceTomlMultilineState(lines[i].slice(parsed.valueStartIndex), state);
+          if (fullPath.length >= 2 && fullPath[0] === "mcp_servers" && fullPath[1] === slug) {
+            const rangeStart = i;
+            state = nextState;
+            while (
+              i + 1 < region.end &&
+              (state.inMultiBasic || state.inMultiLiteral || state.bracketDepth > 0 || state.braceDepth > 0)
+            ) {
+              i++;
+              state = advanceTomlMultilineState(lines[i], state);
+            }
+            matchedInRegion.push({ start: rangeStart, end: i + 1, kind: "dotted" });
+            continue;
+          }
+          state = nextState;
+          continue;
+        }
+      }
+      state = advanceTomlMultilineState(lines[i], state);
+    }
+
+    if (matchedInRegion.length === 0) continue;
+
+    if (region.parentSection) {
+      const sec = region.parentSection;
+      const secContentEnd = findSectionContentEnd(lines, sec.start, sec.end);
+      const removedLineSet = new Set();
+      for (const r of matchedInRegion) {
+        for (let ln = r.start; ln < r.end; ln++) removedLineSet.add(ln);
+      }
+      let hasRemainingKeyContent = false;
+      for (let ln = sec.start + 1; ln < secContentEnd; ln++) {
+        if (removedLineSet.has(ln)) continue;
+        if (!/^\s*(#.*)?$/.test(lines[ln])) {
+          hasRemainingKeyContent = true;
+          break;
+        }
+      }
+      if (!hasRemainingKeyContent) {
+        ops.push({ start: sec.start, end: secContentEnd, kind: "section" });
+        continue;
+      }
+    }
+
+    ops.push(...matchedInRegion);
+  }
+
+  return ops;
+}
+
 function removeTomlServerSections(normalized, slug) {
   const hadTrailingNewline = normalized.endsWith("\n");
   const core = hadTrailingNewline ? normalized.slice(0, -1) : normalized;
   const lines = core.length > 0 ? core.split("\n") : [];
   const sections = findTomlSections(lines);
-  const targets = sections.filter((s) => isAnyServerSection(s, slug));
+  const sectionOps = sections
+    .filter((s) => isAnyServerSection(s, slug))
+    .map((sec) => ({
+      start: sec.start,
+      end: findSectionContentEnd(lines, sec.start, sec.end),
+      kind: "section",
+    }));
+  const dottedOps = findTomlDottedServerRanges(lines, sections, slug);
+  const removeOps = [...sectionOps, ...dottedOps].sort((a, b) => a.start - b.start);
 
-  if (targets.length === 0) {
+  if (removeOps.length === 0) {
     return { changed: false, content: normalized };
   }
 
-  const removeRanges = targets.map((sec) => ({
-    start: sec.start,
-    end: findSectionContentEnd(lines, sec.start, sec.end),
-  }));
-
   const kept = [];
   let cursor = 0;
-  for (const range of removeRanges) {
-    while (cursor < range.start) {
+  for (const op of removeOps) {
+    if (op.start < cursor) continue;
+    while (cursor < op.start) {
       kept.push(lines[cursor++]);
     }
-    // Trim extra blank lines immediately preceding the removed section if followed by blank lines or EOF.
-    while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
-      kept.pop();
-    }
-    cursor = range.end;
-    // Skip leading blank lines right after the removed section when splicing at top of file.
-    if (kept.length === 0) {
-      while (cursor < lines.length && lines[cursor].trim() === "") {
-        cursor++;
+    if (op.kind === "section") {
+      // Trim extra blank lines immediately preceding the removed section if followed by blank lines or EOF.
+      while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
+        kept.pop();
       }
-    } else if (cursor < lines.length && lines[cursor].trim() !== "") {
-      kept.push("");
+      cursor = op.end;
+      // Skip leading blank lines right after the removed section when splicing at top of file.
+      if (kept.length === 0) {
+        while (cursor < lines.length && lines[cursor].trim() === "") {
+          cursor++;
+        }
+      } else if (cursor < lines.length && lines[cursor].trim() !== "") {
+        kept.push("");
+      }
+    } else {
+      cursor = op.end;
     }
   }
   while (cursor < lines.length) {
@@ -634,6 +822,9 @@ function removeTomlServerSections(normalized, slug) {
 
   while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
     kept.pop();
+  }
+  while (kept.length > 0 && kept[0].trim() === "") {
+    kept.shift();
   }
 
   const next = kept.length === 0 ? "" : kept.join("\n") + "\n";
@@ -646,48 +837,82 @@ function upsertTomlServerSection(normalized, slug, renderedBlock) {
   const lines = core.length > 0 ? core.split("\n") : [];
   const sections = findTomlSections(lines);
   const exactTargets = sections.filter((s) => isExactServerSection(s, slug));
+  const subtableTargets = sections.filter((s) => isAnyServerSection(s, slug) && !isExactServerSection(s, slug));
+  const dottedOps = findTomlDottedServerRanges(lines, sections, slug);
   const blockLines = renderedBlock.split("\n");
 
   if (exactTargets.length === 0) {
-    const trimmedEnd = normalized.replace(/\n*$/, "");
-    const next = trimmedEnd.trim().length === 0
-      ? renderedBlock + "\n"
-      : `${trimmedEnd}\n\n${renderedBlock}\n`;
+    const base =
+      subtableTargets.length > 0 || dottedOps.length > 0
+        ? removeTomlServerSections(normalized, slug).content
+        : normalized;
+    const trimmedEnd = base.replace(/\n*$/, "");
+    const next =
+      trimmedEnd.trim().length === 0
+        ? renderedBlock + "\n"
+        : `${trimmedEnd}\n\n${renderedBlock}\n`;
     return { changed: next !== normalized, content: next };
   }
 
   const first = exactTargets[0];
-  const firstContentEnd = findSectionContentEnd(lines, first.start, first.end);
-
-  // Deduplicate if multiple exact [mcp_servers.<slug>] tables existed.
-  const duplicateRanges = exactTargets.slice(1).map((sec) => ({
-    start: sec.start,
-    end: findSectionContentEnd(lines, sec.start, sec.end),
-  }));
+  const ops = [
+    {
+      start: first.start,
+      end: findSectionContentEnd(lines, first.start, first.end),
+      kind: "replace",
+    },
+    ...exactTargets.slice(1).map((sec) => ({
+      start: sec.start,
+      end: findSectionContentEnd(lines, sec.start, sec.end),
+      kind: "section",
+    })),
+    ...subtableTargets.map((sec) => ({
+      start: sec.start,
+      end: findSectionContentEnd(lines, sec.start, sec.end),
+      kind: "section",
+    })),
+    ...dottedOps,
+  ].sort((a, b) => a.start - b.start);
 
   const out = [];
   let cursor = 0;
-  while (cursor < first.start) {
-    out.push(lines[cursor++]);
-  }
-  out.push(...blockLines);
-  cursor = firstContentEnd;
-
-  for (const dup of duplicateRanges) {
-    while (cursor < dup.start) {
+  for (const op of ops) {
+    if (op.start < cursor) continue;
+    while (cursor < op.start) {
       out.push(lines[cursor++]);
     }
-    while (out.length > 0 && out[out.length - 1].trim() === "") {
-      out.pop();
-    }
-    cursor = dup.end;
-    if (cursor < lines.length && lines[cursor].trim() !== "") {
-      out.push("");
+    if (op.kind === "replace") {
+      if (out.length > 0 && out[out.length - 1].trim() !== "") {
+        out.push("");
+      }
+      out.push(...blockLines);
+      cursor = op.end;
+    } else if (op.kind === "section") {
+      while (out.length > 0 && out[out.length - 1].trim() === "") {
+        out.pop();
+      }
+      cursor = op.end;
+      if (out.length === 0) {
+        while (cursor < lines.length && lines[cursor].trim() === "") {
+          cursor++;
+        }
+      } else if (cursor < lines.length && lines[cursor].trim() !== "") {
+        out.push("");
+      }
+    } else {
+      cursor = op.end;
     }
   }
 
   while (cursor < lines.length) {
     out.push(lines[cursor++]);
+  }
+
+  while (out.length > 0 && out[out.length - 1].trim() === "") {
+    out.pop();
+  }
+  while (out.length > 0 && out[0].trim() === "") {
+    out.shift();
   }
 
   const next = out.join("\n") + (hadTrailingNewline || normalized.length === 0 ? "\n" : "");
@@ -805,11 +1030,12 @@ export function configureClaudeCode({
   cwd = process.cwd(),
   homeDir = os.homedir(),
   entry,
+  allowInsecureHttp = false,
   dryRun = false,
   uninstall = false,
 } = {}) {
   const normalizedScope = normalizeScope(scope);
-  const normalizedEntry = normalizeEntry(entry, { uninstall });
+  const normalizedEntry = normalizeEntry(entry, { uninstall, allowInsecureHttp });
   const filePath =
     normalizedScope === "local"
       ? path.join(cwd, ".mcp.json")
@@ -848,11 +1074,12 @@ export function configureCodexCli({
   cwd = process.cwd(),
   homeDir = os.homedir(),
   entry,
+  allowInsecureHttp = false,
   dryRun = false,
   uninstall = false,
 } = {}) {
   const normalizedScope = normalizeScope(scope);
-  const normalizedEntry = normalizeEntry(entry, { uninstall });
+  const normalizedEntry = normalizeEntry(entry, { uninstall, allowInsecureHttp });
   const slug = normalizedEntry.serverName;
   const filePath =
     normalizedScope === "local"
@@ -906,9 +1133,10 @@ export function configureCodexCli({
   }
 
   const renderedBlock = renderCodexTomlBlock(normalizedEntry);
+  const sensitive = entryHasSecrets(normalizedEntry);
   if (!exists) {
     if (!dryRun) {
-      writeTextFile(filePath, renderedBlock + "\n");
+      writeTextFile(filePath, renderedBlock + "\n", { sensitive });
     }
     return {
       client: "codex",
@@ -941,7 +1169,7 @@ export function configureCodexCli({
   }
 
   if (!dryRun) {
-    writeTextFile(filePath, applyEol(content, eol));
+    writeTextFile(filePath, applyEol(content, eol), { sensitive });
   }
   return {
     client: "codex",
@@ -963,11 +1191,12 @@ export function configureCursor({
   cwd = process.cwd(),
   homeDir = os.homedir(),
   entry,
+  allowInsecureHttp = false,
   dryRun = false,
   uninstall = false,
 } = {}) {
   const normalizedScope = normalizeScope(scope);
-  const normalizedEntry = normalizeEntry(entry, { uninstall });
+  const normalizedEntry = normalizeEntry(entry, { uninstall, allowInsecureHttp });
   const filePath =
     normalizedScope === "local"
       ? path.join(cwd, ".cursor", "mcp.json")
@@ -1005,11 +1234,12 @@ export function configureWindsurf({
   cwd = process.cwd(),
   homeDir = os.homedir(),
   entry,
+  allowInsecureHttp = false,
   dryRun = false,
   uninstall = false,
 } = {}) {
   const normalizedScope = normalizeScope(scope);
-  const normalizedEntry = normalizeEntry(entry, { uninstall });
+  const normalizedEntry = normalizeEntry(entry, { uninstall, allowInsecureHttp });
   const filePath =
     normalizedScope === "local"
       ? path.join(cwd, ".windsurf", "mcp.json")
@@ -1046,11 +1276,12 @@ export function configureGeminiCli({
   cwd = process.cwd(),
   homeDir = os.homedir(),
   entry,
+  allowInsecureHttp = false,
   dryRun = false,
   uninstall = false,
 } = {}) {
   const normalizedScope = normalizeScope(scope);
-  const normalizedEntry = normalizeEntry(entry, { uninstall });
+  const normalizedEntry = normalizeEntry(entry, { uninstall, allowInsecureHttp });
   const filePath =
     normalizedScope === "local"
       ? path.join(cwd, ".gemini", "settings.json")
@@ -1156,12 +1387,14 @@ export function runSetup({
   httpUrl = "",
   bearerToken = "",
   useNpx = false,
+  allowInsecureHttp = false,
   includeRules = true,
   dryRun = false,
   uninstall = false,
   cwd = process.cwd(),
   homeDir = os.homedir(),
   stdioEntry = "",
+  platform = process.platform,
 } = {}) {
   const normalizedScope = normalizeScope(scope);
   const resolvedClients = normalizeClients(clients);
@@ -1176,7 +1409,7 @@ export function runSetup({
   let entry;
   let targetSummary;
   if (transport === "http") {
-    const validUrl = uninstall && !trimmedHttpUrl ? "" : validateHttpUrl(trimmedHttpUrl);
+    const validUrl = uninstall && !trimmedHttpUrl ? "" : validateHttpUrl(trimmedHttpUrl, { allowInsecureHttp });
     entry = {
       serverName: SERVER_SLUG,
       transport: "http",
@@ -1188,11 +1421,12 @@ export function runSetup({
       authConfigured: Boolean(entry.bearerToken),
     };
   } else if (useNpx) {
+    const isWin = String(platform || process.platform).toLowerCase() === "win32";
     entry = {
       serverName: SERVER_SLUG,
       transport: "stdio",
-      command: "npx",
-      args: ["-y", SERVER_SLUG, "mcp"],
+      command: isWin ? "cmd" : "npx",
+      args: isWin ? ["/c", "npx", "-y", SERVER_SLUG, "mcp"] : ["-y", SERVER_SLUG, "mcp"],
     };
     targetSummary = {
       command: entry.command,
@@ -1218,6 +1452,7 @@ export function runSetup({
       cwd,
       homeDir,
       entry,
+      allowInsecureHttp,
       dryRun,
       uninstall,
     })

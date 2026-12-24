@@ -79,22 +79,22 @@ npx falconet uninstall --client all --scope local
 |---|---|---|
 | **Claude Code** | `~/.claude.json` + `~/.claude/CLAUDE.md` | `./.mcp.json` + `./CLAUDE.md` |
 | **Codex CLI** | `~/.codex/config.toml` + `~/.codex/AGENTS.md` | `./.codex/config.toml` + `./AGENTS.md` |
-| **Cursor** | `~/.cursor/mcp.json` | `./.cursor/mcp.json` |
-| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | `./.windsurf/mcp.json` |
-| **Gemini CLI** | `~/.gemini/settings.json` | `./.gemini/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `./.cursor/mcp.json` + `./AGENTS.md` |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | `./.windsurf/mcp.json` + `./AGENTS.md` |
+| **Gemini CLI** | `~/.gemini/settings.json` | `./.gemini/settings.json` + `./AGENTS.md` |
 
 ---
 
 ## Cross-OS `.env` File Locations & Precedence
 
-Falconet automatically loads environment variables in strict highest-to-lowest priority order (existing keys are never overwritten by lower-priority files):
+Falconet loads environment variables in strict trusted-first priority order (existing keys are never overwritten by lower-priority files, and only recognized Falconet/provider keys are loaded):
 
 1. **`process.env`** (shell environment variables, CI secrets, or your MCP client's `env` block)
-2. **`./.env`** (project-local `.env` in the current working directory)
-3. **Global user config `.env`** (recommended for global MCP installs):
+2. **Global user config `.env`** (recommended for global MCP installs):
    - **macOS / Linux:** `~/.config/falconet/.env` (or `$XDG_CONFIG_HOME/falconet/.env` when `XDG_CONFIG_HOME` is set)
    - **Windows:** `%APPDATA%\falconet\.env`
-4. **Legacy / fallback:** `~/.falconet/.env`
+3. **Legacy / fallback:** `~/.falconet/.env`
+4. **Local repo `.env`:** `./.env` when running inside a cloned Falconet repo, or in any workspace when `FALCONET_LOAD_CWD_ENV=1` is explicitly set (prevents untrusted third-party repos from poisoning global MCP runs)
 
 ### Creating Your Global `.env` File
 
@@ -133,7 +133,7 @@ PARALLEL_API_KEY=...
 
 ### 2. OpenRouter Only (1 Key, `~$0.0004 - $0.0008/query`)
 
-Uses keyless Keenable `/v1/search/public` + all 20 zero-key primary APIs + System-1 Decision Gate + Muse Ember 1.1.
+Uses keyless Keenable `/v1/search/public` + all 22 zero-key primary APIs + System-1 Decision Gate + Muse Ember 1.1.
 
 ```dotenv
 OPENROUTER_API_KEY=sk-or-...
@@ -147,7 +147,7 @@ Uses `<1ms` heuristic lane routing + BM25/authority filtering with OpenAI Chat C
 OPENAI_API_KEY=sk-...
 # Optional: enable OpenAI /v1/responses wire protocol
 FALCONET_LLM_WIRE=responses
-# Pick any search provider key (or omit to use keyless Keenable + 20 zero-key APIs)
+# Pick any search provider key (or omit to use keyless Keenable + 22 zero-key APIs)
 EXA_API_KEY=...
 # TAVILY_API_KEY=...
 # BRAVE_API_KEY=...
@@ -173,7 +173,7 @@ SERPER_API_KEY=...
 
 ### 6. 100% Local / Zero-Cost (Ollama + SearXNG)
 
-Zero external LLM or search billing. Runs synthesis locally on Ollama and metasearch on your local SearXNG instance alongside the 20 zero-key public APIs.
+Zero external LLM or search billing. Runs synthesis locally on Ollama and metasearch on your local SearXNG instance alongside the 22 zero-key public APIs.
 
 ```dotenv
 OLLAMA_HOST=http://127.0.0.1:11434

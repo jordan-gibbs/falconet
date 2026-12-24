@@ -40,12 +40,13 @@
     "./worker": "./src/mcp/http.mjs"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/prod.test.mjs test/providers.test.mjs test/plumbing.test.mjs test/sources.test.mjs",
+    "test": "node --test test/unit.test.mjs test/prod.test.mjs test/providers.test.mjs test/plumbing.test.mjs test/sources.test.mjs test/security.test.mjs",
     "test:unit": "node --test test/unit.test.mjs",
     "test:prod": "node --test test/prod.test.mjs",
     "test:providers": "node --test test/providers.test.mjs",
     "test:plumbing": "node --test test/plumbing.test.mjs",
     "test:sources": "node --test test/sources.test.mjs",
+    "test:security": "node --test test/security.test.mjs",
     "smoke": "node test/smoke_live.mjs",
     "setup": "node src/cli.mjs setup",
     "providers": "node src/cli.mjs providers",
