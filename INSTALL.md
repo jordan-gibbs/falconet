@@ -120,7 +120,7 @@ Security note: `doctor` and `providers` never print or log secret values. They o
 
 ## Minimal BYOK Key Recipes
 
-You only need **1 LLM backend** to get started. Keenable (`/v1/search/public`) and all **20 zero-key structured primary APIs** (SEC EDGAR, Federal Register, Treasury Fiscal, USAspending, OSV, GitHub, npm/PyPI/crates.io, deps.dev, Hugging Face, OpenAlex, Crossref, arXiv, PubMed, Europe PMC, ClinicalTrials.gov, OpenFDA, World Bank, DBnomics, Wikidata, Wikipedia) work out of the box with no search API key required.
+You only need **1 LLM backend** to get started. Keenable (`/v1/search/public`) and all **22 zero-key structured primary & dev-community APIs** (SEC EDGAR, Federal Register, Treasury Fiscal, USAspending, OSV, GitHub, npm/PyPI/crates.io, deps.dev, Hugging Face, Hacker News, Stack Exchange, OpenAlex, Crossref, arXiv, PubMed, Europe PMC, ClinicalTrials.gov, OpenFDA, World Bank, DBnomics, Wikidata, Wikipedia) work out of the box with no search API key required.
 
 ### 1. OpenRouter + Parallel (Recommended, `~$0.0018/query`)
 
@@ -181,7 +181,7 @@ FALCONET_PILOT_MODEL=qwen3:8b
 SEARXNG_URL=http://127.0.0.1:8080
 ```
 
-See [`.env.example`](.env.example) for all 6 LLM backends, 9 search providers (`parallel`, `keenable`, `serper`, `searxng`, `brave`, `perplexity`, `exa`, `linkup`, `tavily`), custom OpenAI-compatible servers (`FALCONET_LLM_BASE_URL` for vLLM, LiteLLM, Groq, Cerebras, Fireworks, Together, DeepSeek, xAI), and optional rate-limit boosters (`GITHUB_TOKEN`, `COURTLISTENER_API_TOKEN`).
+See [`.env.example`](.env.example) for all 6 LLM backends, 9 search providers (`parallel`, `keenable`, `serper`, `searxng`, `brave`, `perplexity`, `exa`, `linkup`, `tavily`), custom OpenAI-compatible servers (`FALCONET_LLM_BASE_URL` for vLLM, LiteLLM, Groq, Cerebras, Fireworks, Together, DeepSeek, xAI), local docs (`FALCONET_LOCAL_DOCS_DIR`), declarative custom HTTP APIs (`falconet.sources.json` / `FALCONET_CUSTOM_SOURCES`), and optional rate-limit boosters (`GITHUB_TOKEN`, `COURTLISTENER_API_TOKEN`, `STACKEXCHANGE_KEY`).
 
 ---
 
@@ -191,7 +191,7 @@ See [`.env.example`](.env.example) for all 6 LLM backends, 9 search providers (`
 # Check Node version, active LLM backend, decision gate, search providers, and MCP readiness
 npx falconet doctor
 
-# Inspect all 6 LLM backends, 9 search providers, and 20 zero-key structured adapters
+# Inspect all 6 LLM backends, 9 search providers, and 22 zero-key structured adapters
 npx falconet providers
 
 # Run a quick live verification query

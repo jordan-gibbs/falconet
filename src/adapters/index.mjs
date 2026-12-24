@@ -1,9 +1,10 @@
 /**
- * Unified Registry of 18 Zero-Key Structured Adapters (harvested from Hyperresearch).
+ * Unified Registry of 22 Zero-Key Structured & Dev-Community Adapters (+ optional CourtListener).
  *
  * Maps Decision Gate 1 lane picks + lightweight intra-lane precision triggers
  * so ONLY the exact matching primary APIs fire concurrently (never wasting latency).
  */
+import { searchHackerNews, searchStackExchange } from "./community.mjs";
 import { searchEdgar } from "./edgar.mjs";
 import { searchCourtListener, searchFederalRegister, searchTreasuryFiscal, searchUsaSpending } from "./gov.mjs";
 import { searchDepsDev, searchGitHub, searchHuggingFace, searchOsv, searchPackageRegistry } from "./tech.mjs";
@@ -22,6 +23,8 @@ export const ADAPTER_CATALOG = [
   { slug: "package_registry", lane: "tech_pkg", label: "npm / PyPI / crates.io package metadata", zeroKey: true, run: searchPackageRegistry },
   { slug: "deps_dev", lane: "tech_pkg", label: "deps.dev (OpenSSF dependencies & advisories)", zeroKey: true, run: searchDepsDev },
   { slug: "huggingface", lane: "tech_pkg", label: "Hugging Face Hub (models & datasets)", zeroKey: true, run: searchHuggingFace },
+  { slug: "hackernews", lane: "tech_pkg", label: "Hacker News (Algolia stories & dev discussions)", zeroKey: true, run: searchHackerNews },
+  { slug: "stackexchange", lane: "tech_pkg", label: "Stack Exchange / Stack Overflow (answered dev Q&A)", zeroKey: true, optionalKey: "STACKEXCHANGE_KEY", run: searchStackExchange },
   { slug: "openalex", lane: "scholarly", label: "OpenAlex (papers, citations, abstracts)", zeroKey: true, run: searchOpenAlex },
   { slug: "crossref", lane: "scholarly", label: "Crossref (DOIs, journals, citations)", zeroKey: true, run: searchCrossref },
   { slug: "arxiv", lane: "scholarly", label: "arXiv (CS/ML/Physics/Math preprints)", zeroKey: true, run: searchArxiv },
@@ -50,10 +53,14 @@ export function selectAdaptersForQuery(question, lanes = [], explicitSlugs = [])
 
   const q = String(queryText(question));
 
-  // Hard deterministic high-precision ID triggers (0ms, fire even if decision router skipped)
+  // Hard deterministic high-precision ID & community triggers (0ms, fire even if decision router skipped)
   if (/\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|PYSEC-|RUSTSEC-)\b/i.test(q)) picked.add("osv");
   if (/\bNCT\d{8}\b/i.test(q)) picked.add("clinicaltrials");
   if (/\b\d{4}\.\d{4,5}(?:v\d+)?\b/.test(q) && /\barxiv|paper|preprint\b/i.test(q)) picked.add("arxiv");
+  if (/\b(?:hacker\s*news|show\s+hn|ask\s+hn|hn\s+discussion)\b/i.test(q)) picked.add("hackernews");
+  if (/\b(?:stack\s*overflow|stackexchange|stack\s+trace|typeerror|referenceerror|econnrefused|enoent|segfault)\b/i.test(q)) {
+    picked.add("stackexchange");
+  }
 
   for (const lane of lanes || []) {
     if (lane === "sec_edgar") {
@@ -77,6 +84,12 @@ export function selectAdaptersForQuery(question, lanes = [], explicitSlugs = [])
       }
       if (/\b(github|repo|repository|stars|release|changelog)\b/i.test(q) || /[a-z0-9_.-]+\/[a-z0-9_.-]+/.test(q)) {
         picked.add("github");
+      }
+      if (/\b(error|exception|workaround|how\s+to\s+fix|troubleshooting|stack\s*overflow|deprecated\s+warning)\b/i.test(q)) {
+        picked.add("stackexchange");
+      }
+      if (/\b(postmortem|outage|developer\s+consensus|production\s+experience|hacker\s*news|show\s+hn|worth\s+using)\b/i.test(q)) {
+        picked.add("hackernews");
       }
     } else if (lane === "scholarly") {
       if (/\b(arxiv|preprint|llm|transformer|neural|diffusion|machine\s+learning|cs\.|physics|math)\b/i.test(q)) picked.add("arxiv");
@@ -125,6 +138,7 @@ export async function runSelectedAdapters({
         contactEmail: keys.contactEmail || "hello@falconet.dev",
         token: keys.githubToken || "",
         apiToken: keys.courtlistenerToken || "",
+        stackexchangeKey: keys.stackexchangeKey || "",
         timeoutMs,
         fetchImpl,
       });

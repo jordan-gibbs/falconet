@@ -5,7 +5,7 @@
 Falconet (*Microhierax*, the smallest, fastest true falcon) is an open-source BYOK web search and primary-data MCP server built for AI coding agents. It compresses multi-source retrieval into a **~600-token quote-verified payload** (cutting measured end-to-end Claude Opus 5.5 agent token usage by **41.1%** vs built-in `web_10`, `13,228` vs `22,449` total tokens), runs standalone queries at **~$0.0018/query** (up to 45x cheaper than frontier web-tool loops), and deterministically verifies every verbatim quote and canonical URL. Pure Web-standard ESM with **zero npm runtime dependencies**, running identically on **Windows, macOS, Linux (Node >= 20)** and **Cloudflare Workers**. MIT licensed.
 
 - **One MCP tool by default (`fast_verified_answer`):** Supports single full-context `question` or concurrent `questions[]` (2-5 independent lookups).
-- **Universal BYOK:** Works with **6 LLM backends** (OpenRouter, OpenAI Chat + Responses API, Anthropic, Gemini, Ollama, custom OpenAI-compatible), **9 web search APIs**, and **20 zero-key structured primary APIs**.
+- **Universal BYOK:** Works with **6 LLM backends** (OpenRouter, OpenAI Chat + Responses API, Anthropic, Gemini, Ollama, custom OpenAI-compatible), **9 web search APIs**, **22 zero-key structured primary & community APIs**, plus **local Markdown/Docs BM25** and **declarative custom HTTP sources**.
 - **Built-in safety & verification:** Deterministic `<5ms` grounding gate verifies every verbatim quote and number against fetched sources, blocks SSRF/private hosts, fences external content in `<untrusted-source>`, and never logs secrets.
 
 ---
@@ -56,7 +56,7 @@ See **[`INSTALL.md`](INSTALL.md)** for minimal 1-key / 2-key / 100% local Ollama
 flowchart LR
   Q["Agent Query"] --> G1["Gate 1: System-1 Router (~200ms / <1ms)"]
   Q --> W["Web Search Fan-Out (9 BYOK APIs)"]
-  G1 --> A["20 Zero-Key Primary APIs"]
+  G1 --> A["22 Zero-Key Primary & Dev APIs"]
   W --> G2["Gate 2: Keep/Drop Filter (~200ms)"]
   A --> G2
   G2 --> P["Fast Pilot Synthesis (6 LLM Backends)"]
@@ -121,18 +121,37 @@ flowchart LR
 
 Override auto-discovery anytime with `FALCONET_SEARCH_PROVIDERS=parallel,exa,brave` or inspect with `npx falconet providers`.
 
-### 20 Zero-Key Structured Primary-Data APIs
+### 22 Zero-Key Structured Primary & Community APIs
 
-All 20 adapters below require **zero API keys** (plus optional `COURTLISTENER_API_TOKEN` for CourtListener US court opinions, optional `GITHUB_TOKEN` for higher GitHub rate limits, and optional Trueground L1 cartridges):
+All 22 adapters below require **zero API keys** (plus optional `COURTLISTENER_API_TOKEN` for CourtListener US court opinions, optional `GITHUB_TOKEN` and `STACKEXCHANGE_KEY` for higher quotas, and optional Trueground L1 cartridges):
 
-| Domain Lane | Zero-Key Primary APIs |
+| Domain Lane | Zero-Key Primary & Dev-Community APIs |
 |---|---|
 | **SEC Filings (`sec_edgar`)** | SEC EDGAR (10-K, 10-Q, 8-K, XBRL facts) |
 | **Government & Legal (`gov_legal`)** | Federal Register, US Treasury Fiscal Data, USAspending *(+ optional CourtListener)* |
-| **Software & Security (`tech_pkg`)** | OSV.dev (CVEs/GHSAs), GitHub (repos/releases/issues), npm / PyPI / crates.io, deps.dev (OpenSSF), Hugging Face Hub |
+| **Software & Dev (`tech_pkg`)** | OSV.dev (CVEs/GHSAs), GitHub (repos/releases/issues), npm / PyPI / crates.io, deps.dev (OpenSSF), Hugging Face Hub, Hacker News (Algolia), Stack Exchange / Stack Overflow |
 | **Scholarly Literature (`scholarly`)** | OpenAlex, Crossref, arXiv, NCBI PubMed, Europe PMC |
 | **Health & Bio (`health_bio`)** | ClinicalTrials.gov (NCT studies), OpenFDA (labels, recalls, FAERS) |
 | **Macro & Reference (`macro_ref`)** | World Bank, DBnomics (IMF/OECD/Eurostat/ECB/Fed), Wikidata, Wikipedia |
+
+### Bring Your Own Data Sources (Local Docs & Custom HTTP APIs)
+
+1. **Local Markdown / Docs Folder (`FALCONET_LOCAL_DOCS_DIR`):** Point at any local docs folder, runbooks directory, or Obsidian vault (multiple dirs separated by `;` on Windows or `:` on macOS/Linux) for section-level in-memory BM25 search alongside live web retrieval (Node >= 20; cleanly skipped on Workers).
+2. **Declarative Custom HTTP/JSON APIs (`falconet.sources.json` or `FALCONET_CUSTOM_SOURCES`):** Wire any REST/JSON search endpoint (FRED, USPTO, internal company wiki, custom microservice) with zero code edits. Auth placeholders (`${ENV_VAR}`) resolve strictly from environment variables and are never logged; private/localhost hosts are blocked by default unless explicitly opted in with `"allowPrivateHost": true`:
+
+```json
+[
+  {
+    "slug": "company_wiki",
+    "label": "Company Wiki",
+    "url": "https://api.example.com/search?q={{query}}",
+    "headers": { "Authorization": "Bearer ${WIKI_API_TOKEN}" },
+    "resultsPath": "data.items",
+    "fields": { "title": "name", "url": "html_url", "text": "snippet", "date": "updated_at" },
+    "matchKeywords": ["runbook", "oncall", "internal"]
+  }
+]
+```
 
 ---
 

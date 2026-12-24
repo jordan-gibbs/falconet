@@ -1243,7 +1243,7 @@ export function runSetup({
   } else {
     nextSteps.push(`Restart your AI coding client(s) (or reload MCP servers) to activate ${SERVER_SLUG}.`);
     if (transport === "stdio") {
-      nextSteps.push("Run `falconet doctor` to verify your LLM backend, search providers, and 20 zero-key adapters.");
+      nextSteps.push("Run `falconet doctor` to verify your LLM backend, search providers, and 22 zero-key adapters.");
     } else {
       nextSteps.push("Verify your Streamable HTTP MCP endpoint is reachable before calling fast_verified_answer.");
     }

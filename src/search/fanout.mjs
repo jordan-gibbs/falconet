@@ -17,7 +17,9 @@
 import { routeQueryWithDecisions } from "../core/decisions.mjs";
 import { defaultBreakers } from "../core/telemetry.mjs";
 import { BENCHMARK_EXCLUDE_DOMAINS, canonicalUrlKey, isBenchmarkLeakItem, scoreSourceAuthority, todayUtcIso } from "../core/utils.mjs";
+import { searchCustomSources } from "../adapters/custom_sources.mjs";
 import { runSelectedAdapters, selectAdaptersForQuery } from "../adapters/index.mjs";
+import { searchLocalDocs } from "../adapters/local_docs.mjs";
 import { searchTruegroundL1 } from "../adapters/trueground_l1.mjs";
 import { keenableSearch } from "./keenable.mjs";
 import { parallelSearch } from "./parallel.mjs";
@@ -156,13 +158,29 @@ export function buildWideWebQueries(question, todayIso = todayUtcIso()) {
  * When both Keenable and Parallel hit the same canonical URL, keep the richer text
  * and note dual-index corroboration!
  */
+function resolveDedupKey(item) {
+  if (!item?.url) return "";
+  if (item.origin === "local_docs" && String(item.url).startsWith("local://")) {
+    return String(item.url).toLowerCase();
+  }
+  if (item.allowPrivateUrl === true && /^https?:\/\//i.test(String(item.url))) {
+    try {
+      const u = new URL(String(item.url));
+      return `${u.origin}${u.pathname.replace(/\/+$/, "") || "/"}${u.search}`.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+  return canonicalUrlKey(item.url);
+}
+
 export function mergeAndDedupResults(rawItems) {
   const byKey = new Map();
   const ordered = [];
 
   for (const item of rawItems || []) {
     if (!item?.url || !item?.text) continue;
-    const key = canonicalUrlKey(item.url);
+    const key = resolveDedupKey(item);
     if (!key) continue;
 
     if (byKey.has(key)) {
@@ -234,6 +252,23 @@ export async function wideFanOut({
   const l1Promise = useL1
     ? searchTruegroundL1({ query: question, maxCards: 6, env, fetchImpl })
     : Promise.resolve({ ok: true, adapter: "trueground_l1", results: [], elapsed_ms: 0 });
+
+  // Local Markdown/Docs folder search (when FALCONET_LOCAL_DOCS_DIR is set; cleanly no-ops when unset or on Workers)
+  const explicitSet = new Set((explicitAdapters || []).map((s) => String(s || "").trim().toLowerCase()));
+  const shouldRunLocalDocs =
+    Boolean(keys.localDocsDir) && (explicitSet.size === 0 || explicitSet.has("local_docs"));
+  const localDocsPromise = shouldRunLocalDocs
+    ? searchLocalDocs({ query: question, dirs: keys.localDocsDir, maxResults: 5, env })
+    : Promise.resolve({ ok: true, adapter: "local_docs", results: [], elapsed_ms: 0, skipped: "not_configured" });
+
+  // Declarative custom HTTP/JSON sources (FALCONET_CUSTOM_SOURCES / falconet.sources.json)
+  const customSourcesPromise = searchCustomSources({
+    query: question,
+    explicitSlugs: explicitAdapters,
+    env,
+    timeoutMs: Math.min(timeoutMs, 3500),
+    fetchImpl,
+  });
 
   // Decision Gate 1 (~180-250ms via System-1 Decision Models, optional LLM mode, or <1ms local heuristic)
   const decisionPromise =
@@ -425,26 +460,29 @@ export async function wideFanOut({
     extraProvidersPromise = launchExtraProviders();
   }
 
-  // Wait for Decision Gate 1 (~220-450ms) & L1 (<5ms) first!
-  const [route, l1Res] = await Promise.all([decisionPromise, l1Promise]);
+  // Wait for Decision Gate 1 (~220-450ms), L1 (<5ms), and Local Docs first!
+  const [route, l1Res, localDocsRes] = await Promise.all([decisionPromise, l1Promise, localDocsPromise]);
   const rawAdapters = selectAdaptersForQuery(question, route.lanes, explicitAdapters);
   const selectedAdapters = keys.blockBenchmarkLeaks
     ? rawAdapters.filter((s) => s !== "huggingface")
     : rawAdapters;
 
   // Instant evergreen short-circuit: do NOT wait for web searches on settled CS/math textbook queries!
+  const hasLocalDocsHits = (localDocsRes?.results || []).length > 0;
   const isEvergreenDirect =
     route?.ok &&
     route.probs?.needs_web < 0.30 &&
     route.probs?.recency_critical < 0.30 &&
     selectedAdapters.length === 0 &&
-    explicitAdapters.length === 0;
+    explicitAdapters.length === 0 &&
+    !hasLocalDocsHits;
 
   if (isEvergreenDirect) {
     // Let any speculative in-flight promises settle cleanly in background without unhandled rejections
     if (keenablePromise) keenablePromise.catch(() => {});
     if (parallelPromise) parallelPromise.catch(() => {});
     if (extraProvidersPromise) extraProvidersPromise.catch(() => {});
+    if (customSourcesPromise) customSourcesPromise.catch(() => {});
     return {
       todayIso,
       route,
@@ -526,11 +564,12 @@ export async function wideFanOut({
       })
     : Promise.resolve({ results: [], stats: [] });
 
-  let [keenRes, parRes, adaptRes, extraRes] = await Promise.all([
+  let [keenRes, parRes, adaptRes, extraRes, customRes] = await Promise.all([
     keenablePromise,
     parallelPromise,
     adaptersPromise,
     extraProvidersPromise,
+    customSourcesPromise,
   ]);
 
   // Automatic smart fallback: if Keenable was skipped in "smart" mode and Parallel failed or returned <4 hits, fire Keenable now
@@ -557,9 +596,13 @@ export async function wideFanOut({
   }
 
   const l1Items = l1Res.results || [];
+  const localDocsItems = localDocsRes?.results || [];
+  const customItems = customRes?.results || [];
   const extraItems = extraRes?.results || [];
   const rawPool = [
+    ...localDocsItems,
     ...l1Items,
+    ...customItems,
     ...(adaptRes.results || []),
     ...(parRes.results || []),
     ...(keenRes.results || []),
@@ -587,7 +630,12 @@ export async function wideFanOut({
     todayIso,
     route,
     evergreenDirect: false,
-    selectedAdapters: [...(l1Items.length ? ["trueground_l1"] : []), ...selectedAdapters],
+    selectedAdapters: [
+      ...(localDocsItems.length ? ["local_docs"] : []),
+      ...(l1Items.length ? ["trueground_l1"] : []),
+      ...(customRes?.stats || []).filter((s) => s.hits > 0).map((s) => s.adapter),
+      ...selectedAdapters,
+    ],
     results: merged,
     telemetry: {
       elapsed_ms: Math.round(performance.now() - t0),
@@ -613,13 +661,19 @@ export async function wideFanOut({
       },
       search_providers: extraRes?.stats || [],
       adapters: [
+        ...(localDocsItems.length ? [{ adapter: "local_docs", ok: true, hits: localDocsItems.length, elapsed_ms: localDocsRes.elapsed_ms || 0 }] : []),
         ...(l1Items.length ? [{ adapter: "trueground_l1", ok: true, hits: l1Items.length, elapsed_ms: l1Res.elapsed_ms || 0, leaves: l1Res.leaves }] : []),
+        ...(customRes?.stats || []),
         ...(adaptRes.stats || []),
       ],
       l1_hits: l1Items.length,
+      local_docs_hits: localDocsItems.length,
+      custom_sources_hits: customItems.length,
       leaks_blocked: leaksBlocked,
       raw_total_hits:
+        localDocsItems.length +
         l1Items.length +
+        customItems.length +
         (adaptRes.results || []).length +
         (parRes.results || []).length +
         (keenRes.results || []).length +

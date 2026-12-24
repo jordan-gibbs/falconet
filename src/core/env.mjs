@@ -221,9 +221,13 @@ export function resolveRuntimeKeys(envObj = null) {
     decisionsApiKey: getEnv("FALCONET_DECISIONS_API_KEY", envObj, ""),
     decisionMode, // auto|decisions|llm|heuristic
 
-    // Optional structured adapter credentials & polite User-Agent contact
+    // Optional structured adapter credentials, custom sources, & polite User-Agent contact
     githubToken: getEnv("GITHUB_TOKEN", envObj),
     courtlistenerToken: getEnv("COURTLISTENER_API_TOKEN", envObj),
+    stackexchangeKey: getEnv("STACKEXCHANGE_KEY", envObj),
+    localDocsDir: getEnv("FALCONET_LOCAL_DOCS_DIR", envObj, ""),
+    sourcesFile: getEnv("FALCONET_SOURCES_FILE", envObj, ""),
+    customSources: getEnv("FALCONET_CUSTOM_SOURCES", envObj, ""),
     contactEmail: getEnv("CONTACT_EMAIL", envObj, "hello@falconet.dev"),
 
     // Model & routing configuration

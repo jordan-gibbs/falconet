@@ -19,6 +19,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { inspectCustomSources } from "./adapters/custom_sources.mjs";
+import { parseLocalDocsDirs } from "./adapters/local_docs.mjs";
 import { resolveDecisionModels } from "./core/decisions.mjs";
 import { loadNodeEnv, resolveRuntimeKeys } from "./core/env.mjs";
 import { LLM_PROVIDER_CATALOG, resolveLlmBackend } from "./core/llm.mjs";
@@ -167,7 +169,9 @@ function buildProvidersReport(keys) {
         ? Boolean(keys.githubToken)
         : a.optionalKey === "COURTLISTENER_API_TOKEN"
           ? Boolean(keys.courtlistenerToken)
-          : false;
+          : a.optionalKey === "STACKEXCHANGE_KEY"
+            ? Boolean(keys.stackexchangeKey)
+            : false;
     return {
       ...a,
       status: a.zeroKey
@@ -309,8 +313,17 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
   await startLocalHttpServer({ port });
   console.log(`falconet Streamable HTTP MCP listening on http://127.0.0.1:${port}/mcp`);
 } else if (cmd === "sources") {
+  const keys = resolveRuntimeKeys();
   for (const a of listAdapters()) {
     console.log(`${a.slug.padEnd(18)} [${a.lane.padEnd(10)}] ${a.label}${a.zeroKey ? " (zero-key)" : ` (optional: ${a.optionalKey})`}`);
+  }
+  const localDirs = parseLocalDocsDirs(keys.localDocsDir);
+  if (localDirs.length) {
+    console.log(`local_docs         [local     ] Local Markdown/Docs BM25 (${localDirs.length} dir${localDirs.length === 1 ? "" : "s"} configured)`);
+  }
+  const custom = await inspectCustomSources();
+  for (const s of custom.sources) {
+    console.log(`custom:${s.slug.padEnd(11)} [custom    ] ${s.label} (${s.method} ${s.endpoint})`);
   }
 } else if (cmd === "providers") {
   const keys = resolveRuntimeKeys();
@@ -351,6 +364,8 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
   const configuredSearch = detectConfiguredSearchProviders(keys);
   const keyedSearch = report.searchProviders.filter((s) => s.hasKey).map((s) => s.id);
   const zeroKeyAdapters = report.adapters.filter((a) => a.zeroKey).length;
+  const localDirs = parseLocalDocsDirs(keys.localDocsDir);
+  const customInfo = await inspectCustomSources();
   const routeDecisionModel = resolveDecisionModels("routing", keys)[0];
   const filterDecisionModel = resolveDecisionModels("filter", keys)[0];
   let decisionMode = "";
@@ -395,7 +410,12 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
             webStrategy: keys.webStrategy,
             override: keys.searchProviders || null,
           },
-          adapters: { zeroKey: zeroKeyAdapters, total: report.adapters.length },
+          adapters: {
+            zeroKey: zeroKeyAdapters,
+            total: report.adapters.length,
+            localDocsDirs: localDirs.length,
+            customSources: customInfo.sources.map((s) => s.slug),
+          },
           mcp: { stdioReady, httpReady, primaryTool: "fast_verified_answer" },
           installSnippets: snippets,
         },
@@ -421,6 +441,15 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
       `  Search Providers: ${configuredSearch.join(", ")} (${keyedSearch.length} keyed, keyless Keenable active; strategy=${keys.webStrategy})`
     );
     console.log(`  Structured APIs:  ${zeroKeyAdapters} zero-key adapters ready (${report.adapters.length} total)`);
+    if (localDirs.length || customInfo.sources.length) {
+      const extras = [
+        localDirs.length ? `local_docs=${localDirs.length} dir(s)` : "",
+        customInfo.sources.length ? `custom_http=[${customInfo.sources.map((s) => s.slug).join(", ")}]` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      console.log(`  Custom Sources:   ${extras}`);
+    }
     console.log(`  MCP Readiness:    stdio=${stdioReady ? "ready" : "missing"}, http=${httpReady ? "ready" : "missing"}, tool=fast_verified_answer`);
     console.log("");
     console.log("1-Line MCP Install Snippets:");
@@ -428,7 +457,7 @@ if (cmd === "setup" || cmd === "install" || cmd === "uninstall") {
     console.log(`  Codex CLI:   ${snippets.codexCli}`);
     console.log(`  Local HTTP:  ${snippets.localHttp}`);
     console.log("");
-    console.log("Tip: Run `falconet providers` to inspect all 6 LLM backends, 9 search providers, and 20 zero-key adapters.");
+    console.log(`Tip: Run \`falconet providers\` to inspect all 6 LLM backends, 9 search providers, and ${zeroKeyAdapters} zero-key adapters.`);
   }
 } else if (cmd === "ask") {
   const q = positionalText();

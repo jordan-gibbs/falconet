@@ -1,7 +1,7 @@
 {
   "name": "falconet",
   "version": "0.1.0",
-  "description": "Ultra-fast, lightweight BYOK web search and primary-data verified answer MCP: 9 web search APIs, 20 zero-key structured adapters, 6 LLM backends, System-1 noise pruning, ~600-token verified payloads (-41% total agent tokens).",
+  "description": "Ultra-fast, lightweight BYOK web search and primary-data verified answer MCP: 9 web search APIs, 22 zero-key structured adapters, local docs & custom HTTP sources, 6 LLM backends, ~600-token verified payloads (-41% total agent tokens).",
   "type": "module",
   "keywords": [
     "falconet",
@@ -40,11 +40,12 @@
     "./worker": "./src/mcp/http.mjs"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/prod.test.mjs test/providers.test.mjs test/plumbing.test.mjs",
+    "test": "node --test test/unit.test.mjs test/prod.test.mjs test/providers.test.mjs test/plumbing.test.mjs test/sources.test.mjs",
     "test:unit": "node --test test/unit.test.mjs",
     "test:prod": "node --test test/prod.test.mjs",
     "test:providers": "node --test test/providers.test.mjs",
     "test:plumbing": "node --test test/plumbing.test.mjs",
+    "test:sources": "node --test test/sources.test.mjs",
     "smoke": "node test/smoke_live.mjs",
     "setup": "node src/cli.mjs setup",
     "providers": "node src/cli.mjs providers",
