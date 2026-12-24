@@ -5,11 +5,13 @@
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](package.json)
 
-**25+ web & primary-data APIs -> System-1 noise pruning -> ~600-token quote-verified answer in ~3s.**
+**Stop burning frontier LLM tokens and context windows on raw web search.**
 
-Falconet (*Microhierax*, the smallest, fastest true falcon) is an open-source BYOK web search and primary-data MCP server built for AI coding agents. It compresses multi-source retrieval into a **~600-token quote-verified payload** (cutting measured end-to-end Claude Opus 5.5 agent token usage by **41.1%** vs built-in `web_10`, `13,228` vs `22,449` total tokens), runs standalone queries at **~$0.0018/query** (up to 45x cheaper than frontier web-tool loops), and deterministically verifies every verbatim quote and canonical URL. Pure Web-standard ESM with **zero npm runtime dependencies**, running identically on **Windows, macOS, Linux (Node >= 20)** and **Cloudflare Workers**. MIT licensed.
+Every time your coding agent runs multi-step web search and page-fetch loops, your most expensive frontier model wastes tens of thousands of tokens chewing through noisy HTML, SEO spam, and duplicate snippets, polluting the context window you actually need for code and reasoning.
 
-- **One MCP tool by default (`fast_verified_answer`):** Supports single full-context `question` or concurrent `questions[]` (2-5 independent lookups).
+**Falconet** is an open-source BYOK web search and primary-data MCP server that offloads retrieval, noise pruning, and verification out of your main agent loop. It fans out across **25+ web and primary-data APIs**, strips noise with fast System-1 decision models, synthesizes via a cheap pilot LLM (`~$0.0018/query`), and hands your frontier agent a single **~600-token quote-verified answer in ~3s** (cutting measured end-to-end Claude Opus 5.5 agent token usage by **41.1%** vs built-in `web_10`, `13,228` vs `22,449` total tokens). Pure Web-standard ESM with **zero npm runtime dependencies**, running identically on **Windows, macOS, Linux (Node >= 20)** and **Cloudflare Workers**. MIT licensed.
+
+- **Keep your context window clean:** One MCP tool by default (`fast_verified_answer`) returns a compact ~600-token verified packet instead of dumping raw search pages into your frontier model's context. Supports single full-context `question` or concurrent `questions[]` (2-5 independent lookups).
 - **Universal BYOK:** Works with **6 LLM backends** (OpenRouter, OpenAI Chat + Responses API, Anthropic, Gemini, Ollama, custom OpenAI-compatible), **9 web search APIs**, **22 zero-key structured primary & community APIs**, plus **local Markdown/Docs BM25** and **declarative custom HTTP sources**.
 - **Built-in safety & verification:** Deterministic `<5ms` grounding gate verifies every verbatim quote and number against fetched sources, blocks SSRF/private hosts, fences external content in `<untrusted-source>`, and never logs secrets.
 
