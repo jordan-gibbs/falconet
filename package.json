@@ -20,7 +20,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/jordan-gibbs/falconet.git"
+    "url": "git+https://github.com/jordan-gibbs/falconet.git"
   },
   "files": [
     "src/",
@@ -31,8 +31,8 @@
     ".env.example"
   ],
   "bin": {
-    "falconet": "./src/cli.mjs",
-    "falconet-mcp": "./src/mcp/stdio.mjs"
+    "falconet": "src/cli.mjs",
+    "falconet-mcp": "src/mcp/stdio.mjs"
   },
   "exports": {
     ".": "./src/engine/pipeline.mjs",
