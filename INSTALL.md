@@ -10,10 +10,10 @@ Paste this prompt directly into **Claude Code**, **Codex CLI**, **Cursor**, **Wi
 
 ```text
 Install falconet as my primary verified web and primary-data search MCP server:
-1. Check Node >= 20 (`node -v`). If inside a local clone, use `node src/cli.mjs`; otherwise install globally with `npm install -g github:jordan-gibbs/falconet` (or use `npx falconet` once published on npm).
-2. Run setup for my active coding agent(s) (for example: `falconet setup --client claude,codex --scope global`, or `--client all`), which registers the MCP server and appends the fenced primary-with-backup search rule to CLAUDE.md and AGENTS.md without overwriting existing instructions.
-3. Check whether an LLM key is already configured via `falconet doctor --json` (never print or log any secret values). If no LLM backend is active yet, show me the global .env path for my OS and ask me to add one LLM key (e.g. OPENROUTER_API_KEY + optional PARALLEL_API_KEY, or OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OLLAMA_HOST).
-4. Once configured, re-run `falconet doctor` and `falconet providers` to confirm status is PASS, then confirm I can restart or reload my MCP client.
+1. Check Node >= 20 (`node -v`). Use `npx -y falconet` (or `node src/cli.mjs` inside a local clone, or install globally with `npm install -g falconet`).
+2. Run setup for my active coding agent(s) (for example: `npx -y falconet setup --client claude,codex --scope global --npx`, or `--client all`), which registers the MCP server and appends the fenced primary-with-backup search rule to CLAUDE.md and AGENTS.md without overwriting existing instructions.
+3. Check whether an LLM key is already configured via `npx -y falconet doctor --json` (never print or log any secret values). If no LLM backend is active yet, show me the global .env path for my OS and ask me to add one LLM key (e.g. OPENROUTER_API_KEY + optional PARALLEL_API_KEY, or OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OLLAMA_HOST).
+4. Once configured, re-run `npx -y falconet doctor` and `npx -y falconet providers` to confirm status is PASS, then confirm I can restart or reload my MCP client.
 ```
 
 ---
@@ -22,23 +22,24 @@ Install falconet as my primary verified web and primary-data search MCP server:
 
 ### Local BYOK (Stdio MCP)
 
-Install globally from GitHub (or use `node src/cli.mjs` inside a local clone, or `npx falconet` once published to npm), then register the local stdio MCP server and add the fenced routing rule block to `CLAUDE.md` / `AGENTS.md` (idempotent and safe to re-run):
+Run via `npx -y falconet` (or install globally with `npm install -g falconet`, or run `node src/cli.mjs` inside a local clone) to register the stdio MCP server and add the fenced routing rule block to `CLAUDE.md` / `AGENTS.md` (idempotent and safe to re-run):
 
 ```bash
-# Install globally from GitHub
-npm install -g github:jordan-gibbs/falconet
+# Zero-install via npx (Claude Code + Codex CLI, global user config)
+npx -y falconet setup --client claude,codex --scope global --npx
 
-# Claude Code + Codex CLI (global user config)
+# Or install globally from npm
+npm install -g falconet
 falconet setup --client claude,codex --scope global
 
 # All supported clients (Claude Code, Codex CLI, Cursor, Windsurf, Gemini CLI)
-falconet setup --client all
+npx -y falconet setup --client all --npx
 
 # Project-local config inside the current repository only
-falconet setup --client claude,codex --scope local
+npx -y falconet setup --client claude,codex --scope local --npx
 
 # Preview changes without writing any files
-falconet setup --client all --dry-run
+npx -y falconet setup --client all --npx --dry-run
 ```
 
 If you cloned this repository locally instead of using `npx`:

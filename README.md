@@ -1,5 +1,6 @@
 # Falconet
 
+[![npm version](https://img.shields.io/npm/v/falconet.svg)](https://www.npmjs.com/package/falconet)
 [![CI](https://github.com/jordan-gibbs/falconet/actions/workflows/eval.yml/badge.svg)](https://github.com/jordan-gibbs/falconet/actions/workflows/eval.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
@@ -22,11 +23,14 @@ Every time your coding agent runs multi-step web search and page-fetch loops, yo
 Install into **Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**, or **Gemini CLI** with one command (registers the `falconet` MCP server and appends a fenced primary-with-backup search rule to `CLAUDE.md` / `AGENTS.md`):
 
 ```bash
-# Option A: Install globally from GitHub (works immediately)
-npm install -g github:jordan-gibbs/falconet
+# Option A: Zero-install via npx (fastest)
+npx -y falconet setup --client claude,codex --npx
+
+# Option B: Install globally from npm
+npm install -g falconet
 falconet setup --client claude,codex
 
-# Option B: Clone and run locally (zero global install)
+# Option C: Clone and run locally (zero global install)
 git clone https://github.com/jordan-gibbs/falconet.git && cd falconet
 node src/cli.mjs setup --client claude,codex
 ```
@@ -34,12 +38,12 @@ node src/cli.mjs setup --client claude,codex
 Add **at least ONE LLM key** (for example `OPENROUTER_API_KEY` + optional `PARALLEL_API_KEY`) to your OS global config (`~/.config/falconet/.env` on macOS/Linux, `%APPDATA%\falconet\.env` on Windows) or `./.env` inside a cloned repo, then verify:
 
 ```bash
-# If installed globally (Option A):
-falconet doctor
-falconet providers
-falconet ask "What is Cloudflare D1 Workers Paid monthly rows read limit?"
+# Via npx (Option A) or global install (Option B - drop `npx -y`):
+npx -y falconet doctor
+npx -y falconet providers
+npx -y falconet ask "What is Cloudflare D1 Workers Paid monthly rows read limit?"
 
-# If running from a local clone with zero global install (Option B):
+# If running from a local clone with zero global install (Option C):
 node src/cli.mjs doctor
 node src/cli.mjs providers
 node src/cli.mjs ask "What is Cloudflare D1 Workers Paid monthly rows read limit?"
@@ -50,10 +54,10 @@ node src/cli.mjs ask "What is Cloudflare D1 Workers Paid monthly rows read limit
 Paste this into Claude Code, Codex CLI, Cursor, Windsurf, or Gemini CLI:
 
 ```text
-Install Falconet from https://github.com/jordan-gibbs/falconet as my primary web search MCP:
-1. Install globally via `npm install -g github:jordan-gibbs/falconet` (or clone locally), run `falconet setup --client claude,codex --scope global`, and keep built-in WebSearch/WebFetch as backup.
-2. Run `falconet doctor --json` (never print secret values). If no LLM backend is configured yet, tell me the global .env path for my OS and ask me to add one LLM key.
-3. Re-run `falconet doctor` and `falconet providers` to verify PASS.
+Install Falconet (https://www.npmjs.com/package/falconet) as my primary web search MCP:
+1. Run `npx -y falconet setup --client claude,codex --scope global --npx` to register the MCP server and keep built-in WebSearch/WebFetch as backup.
+2. Run `npx -y falconet doctor --json` (never print secret values). If no LLM backend is configured yet, tell me the global .env path for my OS and ask me to add one LLM key.
+3. Re-run `npx -y falconet doctor` and `npx -y falconet providers` to verify PASS.
 ```
 
 See **[`INSTALL.md`](INSTALL.md)** for 1-key / 2-key / 100% local Ollama + SearXNG recipes, remote Streamable HTTP setup, and Cloudflare Workers deployment.
