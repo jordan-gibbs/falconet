@@ -34,9 +34,15 @@ node src/cli.mjs setup --client claude,codex
 Add **at least ONE LLM key** (for example `OPENROUTER_API_KEY` + optional `PARALLEL_API_KEY`) to your OS global config (`~/.config/falconet/.env` on macOS/Linux, `%APPDATA%\falconet\.env` on Windows) or `./.env` inside a cloned repo, then verify:
 
 ```bash
+# If installed globally (Option A):
 falconet doctor
 falconet providers
 falconet ask "What is Cloudflare D1 Workers Paid monthly rows read limit?"
+
+# If running from a local clone with zero global install (Option B):
+node src/cli.mjs doctor
+node src/cli.mjs providers
+node src/cli.mjs ask "What is Cloudflare D1 Workers Paid monthly rows read limit?"
 ```
 
 ### Let Your Coding Agent Install It
@@ -174,6 +180,7 @@ All 22 adapters require **zero API keys** (plus optional `GITHUB_TOKEN`, `STACKE
 
 ```bash
 # CLI setup, diagnostics, local HTTP server, and uninstall
+# (Using a local clone instead of global install? Replace `falconet` with `node src/cli.mjs`.)
 falconet setup --client all
 falconet doctor
 falconet providers
